@@ -19,6 +19,12 @@ const path = require('path');
 const os = require('os');
 const { spawnSync } = require('child_process');
 
+// Stamped by `memspec init` with the absolute path to this package's dist/cli.js
+// so the copied hook can run the CLI via `process.execPath` directly (no shell)
+// on Windows (where npm installs a `.cmd` shim that spawnSync refuses without
+// `shell: true`) and when PATH omits the global npm bin directory.
+const INSTALLED_CLI_PATH = null;
+
 function findMemspecRoot(cwd) {
   if (process.env.MEMSPEC_ROOT) {
     const candidate = process.env.MEMSPEC_ROOT;
@@ -144,30 +150,32 @@ function emit(additionalContext) {
   process.exit(0);
 }
 
-let input = '';
-const stdinTimeout = setTimeout(() => {
-  // Stdin never closed — still try to do useful work using process cwd.
-  try {
-    runHook({});
-  } catch (e) {
-    emit('');
-  }
-}, 10000);
+function startFromStdin() {
+  let input = '';
+  const stdinTimeout = setTimeout(() => {
+    // Stdin never closed — still try to do useful work using process cwd.
+    try {
+      runHook({});
+    } catch (e) {
+      emit('');
+    }
+  }, 10000);
 
-process.stdin.setEncoding('utf8');
-process.stdin.on('data', (chunk) => {
-  input += chunk;
-});
-process.stdin.on('end', () => {
-  clearTimeout(stdinTimeout);
-  let data = {};
-  try {
-    data = input ? JSON.parse(input) : {};
-  } catch {
-    // ignore malformed input
-  }
-  runHook(data);
-});
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', (chunk) => {
+    input += chunk;
+  });
+  process.stdin.on('end', () => {
+    clearTimeout(stdinTimeout);
+    let data = {};
+    try {
+      data = input ? JSON.parse(input) : {};
+    } catch {
+      // ignore malformed input
+    }
+    runHook(data);
+  });
+}
 
 
 // Repo name for the cwd (git toplevel basename), sanitized to FTS-safe tokens; null outside a repo.
@@ -231,9 +239,172 @@ function resolveScope(memspecRoot, cwd) {
   return undefined;
 }
 
+function defaultIsFile(filePath) {
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function getEnvValue(env, key, isWin) {
+  if (!env) return undefined;
+  if (env[key] !== undefined) return env[key];
+  if (!isWin) return undefined;
+  const upper = key.toUpperCase();
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toUpperCase() === upper) return v;
+  }
+  return undefined;
+}
+
+function isLocalAbsolutePath(target, isWin, pathMod) {
+  if (!target || typeof target !== 'string') return false;
+  if (isWin) {
+    // Only local drive-letter absolute paths (e.g. C:\...); reject UNC shares
+    // (\\server\share) which can block fs.statSync past the 5s hook timeout,
+    // extended UNC paths, root-relative (\foo), and relative paths.
+    return /^[A-Za-z]:[\\/]/.test(target);
+  }
+  return pathMod.isAbsolute(target) && !target.startsWith('//');
+}
+
+function defaultReadFile(filePath) {
+  try {
+    return fs.readFileSync(filePath, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+function cliFromCmdShim(shimPath, shimDir, pathMod, readFile) {
+  try {
+    const content = readFile(shimPath);
+    if (!content) return null;
+    const match = content.match(/%[~]?dp0%[\\/]+([^"'\r\n]+?[\\/]memspec[\\/]dist[\\/]cli\.js)/i);
+    if (!match) return null;
+    return pathMod.resolve(shimDir, match[1]);
+  } catch {
+    return null;
+  }
+}
+
+// Resolve memspec's dist/cli.js so we can invoke it via `process.execPath`
+// without `shell: true` (fixes Windows `.cmd` shim ENOENT and stripped PATHs).
+function resolveCliScript(opts = {}) {
+  const platform = opts.platform ?? process.platform;
+  const env = opts.env ?? process.env;
+  const execPath = opts.execPath ?? process.execPath;
+  const hookDir = opts.hookDir ?? __dirname;
+  const installedCliPath = opts.installedCliPath !== undefined ? opts.installedCliPath : INSTALLED_CLI_PATH;
+  const isWin = platform === 'win32';
+  const pathMod = opts.pathMod ?? (platform === process.platform ? path : (isWin ? path.win32 : path.posix));
+  const isFile = opts.isFile ?? defaultIsFile;
+  const readFile = opts.readFile ?? defaultReadFile;
+
+  const candidates = [];
+
+  // Probe the hook's own package identity first so an older global copy never
+  // shadows an explicit `memspec init` install or a direct package/checkout run,
+  // and so disconnected mapped drives on PATH are never stat'd on the hot path.
+  //
+  // 1. Stamped package dist/cli.js path written by `memspec init`.
+  if (isLocalAbsolutePath(installedCliPath, isWin, pathMod)) {
+    candidates.push(installedCliPath);
+  }
+
+  // 2. Hook run directly out of the installed package or git checkout.
+  if (hookDir && isLocalAbsolutePath(hookDir, isWin, pathMod)) {
+    candidates.push(pathMod.resolve(hookDir, '..', 'dist', 'cli.js'));
+  }
+
+  // 3. Sibling node_modules beside the running node executable (nvm-windows,
+  //    standard Windows Node prefix, Scoop, fnm) and POSIX lib/node_modules.
+  if (isLocalAbsolutePath(execPath, isWin, pathMod)) {
+    const execDir = pathMod.dirname(execPath);
+    candidates.push(pathMod.join(execDir, 'node_modules', 'memspec', 'dist', 'cli.js'));
+    candidates.push(pathMod.join(execDir, '..', 'lib', 'node_modules', 'memspec', 'dist', 'cli.js'));
+  }
+
+  // 4. Default Windows npm global prefix (%APPDATA%\npm).
+  const appData = isWin ? getEnvValue(env, 'APPDATA', true) : undefined;
+  if (isLocalAbsolutePath(appData, true, pathMod)) {
+    candidates.push(pathMod.join(appData, 'npm', 'node_modules', 'memspec', 'dist', 'cli.js'));
+  }
+
+  const seen = new Set();
+  for (const candidate of candidates) {
+    const normalized = pathMod.normalize(candidate);
+    if (seen.has(normalized)) continue;
+    seen.add(normalized);
+    if (isFile(normalized)) return normalized;
+  }
+
+  // 5. Fallback: scan active PATH entries containing a memspec shim/binary
+  //    (covers pnpm global upgrades, custom `npm config set prefix`, and
+  //    manually copied hooks). Skip relative entries and UNC shares.
+  const rawPath = getEnvValue(env, 'PATH', isWin) || '';
+  for (const segment of rawPath.split(pathMod.delimiter)) {
+    const dir = segment.trim().replace(/^"(.*)"$/, '$1');
+    if (!isLocalAbsolutePath(dir, isWin, pathMod)) continue;
+    const cmdShim = pathMod.join(dir, 'memspec.cmd');
+    const hasCmdShim = isWin && isFile(cmdShim);
+    const hasShim = hasCmdShim || isFile(pathMod.join(dir, 'memspec'));
+    if (!hasShim) continue;
+    const pathCandidates = [];
+    if (hasCmdShim) {
+      const parsed = cliFromCmdShim(cmdShim, dir, pathMod, readFile);
+      if (parsed && isLocalAbsolutePath(parsed, isWin, pathMod)) {
+        pathCandidates.push(parsed);
+      }
+    }
+    pathCandidates.push(
+      pathMod.join(dir, 'node_modules', 'memspec', 'dist', 'cli.js'),
+      pathMod.join(dir, '..', 'lib', 'node_modules', 'memspec', 'dist', 'cli.js'),
+    );
+    for (const candidate of pathCandidates) {
+      const normalized = pathMod.normalize(candidate);
+      if (seen.has(normalized)) continue;
+      seen.add(normalized);
+      if (isFile(normalized)) return normalized;
+    }
+  }
+  return null;
+}
+
+function spawnMemspec(args, options, deps = {}) {
+  const platform = deps.platform ?? process.platform;
+  const spawn = deps.spawnSync ?? spawnSync;
+  const execPath = deps.execPath ?? process.execPath;
+  const resolveCli = deps.resolveCliScript ?? (() => resolveCliScript({
+    platform,
+    env: (options && options.env) || process.env,
+    execPath,
+  }));
+
+  let direct = null;
+  if (platform !== 'win32') {
+    direct = spawn('memspec', args, options);
+    if (!(direct.error && direct.error.code === 'ENOENT')) {
+      return direct;
+    }
+  }
+  const cliScript = resolveCli();
+  if (cliScript) {
+    return spawn(execPath, [cliScript, ...args], options);
+  }
+  if (direct) return direct;
+  return {
+    error: Object.assign(new Error('memspec CLI (dist/cli.js) not found'), { code: 'ENOENT' }),
+    status: null,
+    stdout: '',
+    stderr: '',
+  };
+}
+
 // One `memspec context` run. Returns trimmed stdout, or null when the CLI failed.
 function runContext(memspecRoot, projectRoot, extraArgs) {
-  const child = spawnSync('memspec', ['context', '--format', 'markdown', '--cwd', projectRoot, ...extraArgs], {
+  const child = spawnMemspec(['context', '--format', 'markdown', '--cwd', projectRoot, ...extraArgs], {
     encoding: 'utf8',
     timeout: 5000,
     env: { ...process.env, MEMSPEC_ROOT: memspecRoot },
@@ -319,4 +490,10 @@ function runHook(data) {
     }
     emit('');
   }
+}
+
+module.exports = { resolveCliScript, spawnMemspec };
+
+if (require.main === module) {
+  startFromStdin();
 }
