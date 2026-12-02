@@ -101,7 +101,7 @@ fi
 # in frontmatter), so resolve top stale IDs via `memspec sweep --dry-run`.
 STALE_FILES=""
 if command -v memspec >/dev/null 2>&1; then
-  STALE_IDS=$(MEMSPEC_ROOT="$ROOT" memspec sweep --dry-run --cwd "$ROOT" 2>/dev/null | grep -Eo 'ms_[0-9A-Za-z]+' | head -15 || true)
+  STALE_IDS=$(MEMSPEC_ROOT="$ROOT" memspec sweep --dry-run --cwd "$ROOT" 2>/dev/null | sed -n 's/^  \(ms_[0-9A-Za-z]*\) |.*/\1/p' | head -15 || true)
   for sid in $STALE_IDS; do
     match=$(find "$ROOT/memory" "$ROOT/observations" -name "${sid}.md" 2>/dev/null | head -1)
     if [ -n "$match" ]; then

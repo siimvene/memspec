@@ -1,5 +1,5 @@
-import { createHash } from 'node:crypto';
-import { closeSync, mkdirSync, openSync, rmSync, statSync, writeSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { closeSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 
 /** A lock older than this is a crashed writer's, and is reclaimed. Every locked section takes well under a second. */
@@ -75,29 +75,56 @@ export function withFileLock<T>(storeRoot: string, key: string, fn: () => T, opt
     fd = acquire();
     if (fd === null && age >= LOCK_STALE_MS && Date.now() >= deadline) throw busy();
   }
+  const token = `${process.pid}:${randomBytes(8).toString('hex')}\n`;
   try {
-    writeSync(fd, `${process.pid}\n`);
+    writeSync(fd, token);
   } finally {
     closeSync(fd);
   }
   try {
     return fn();
   } finally {
-    rmSync(path, { force: true });
+    // Only unlink if the lock file still carries our own token — never delete
+    // a successor's lock if another writer reclaimed an expired lock.
+    try {
+      if (readFileSync(path, 'utf8') === token) {
+        rmSync(path, { force: true });
+      }
+    } catch {
+      // Already removed or unreadable; leave alone.
+    }
   }
 }
 
 /**
- * Acquire several lock keys in sorted canonical order (deduped) so multi-record
- * writers (`relate` cross-record exclusion, `supersede` collapsing N ids)
- * serialize cleanly with single-record writers (`verify`, `anchor`, `probe`,
- * `reconcile`) without deadlocking.
+ * Acquire several lock keys in sorted canonical order (deduped) sharing one
+ * total wait budget so multi-record writers (`relate` cross-record exclusion,
+ * `supersede` collapsing N ids) serialize cleanly with single-record writers
+ * without deadlocking or stretching lock hold time past LOCK_STALE_MS.
  */
 export function withFileLocks<T>(storeRoot: string, keys: readonly string[], fn: () => T, options: FileLockOptions = {}): T {
-  const ordered = [...new Set(keys)].sort();
+  return withStoreLocks(keys.map((key) => ({ storeRoot, key })), fn, options);
+}
+
+/**
+ * Acquire locks across one or more store roots in canonical `(storeRoot, key)`
+ * order, sharing a single wait deadline across all acquisitions.
+ */
+export function withStoreLocks<T>(
+  targets: ReadonlyArray<{ storeRoot: string; key: string }>,
+  fn: () => T,
+  options: FileLockOptions = {},
+): T {
+  const unique = new Map<string, { storeRoot: string; key: string }>();
+  for (const t of targets) unique.set(`${t.storeRoot}\0${t.key}`, t);
+  const ordered = [...unique.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)).map(([, t]) => t);
+  const totalWait = options.waitMs ?? 0;
+  const deadline = totalWait > 0 ? Date.now() + totalWait : 0;
   const run = (index: number): T => {
     if (index >= ordered.length) return fn();
-    return withFileLock(storeRoot, ordered[index], () => run(index + 1), options);
+    const { storeRoot, key } = ordered[index];
+    const remaining = deadline > 0 ? Math.max(0, deadline - Date.now()) : 0;
+    return withFileLock(storeRoot, key, () => run(index + 1), { ...options, waitMs: remaining });
   };
   return run(0);
 }

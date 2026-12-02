@@ -100,14 +100,26 @@ export function runProbe(id: string, options: ProbeOptions): ProbeResult {
   const result = checkProbe(probe, projectRoot, timeoutMs);
   if (result.status === 'match') {
     // The probe actually ran and the world still matches the baseline — that
-    // is a real mechanical witness; refresh recency. check_by scheduling
-    // stays verify's job.
+    // is a real mechanical witness; refresh recency only if the record's probe
+    // was not replaced concurrently while this command was executing.
+    let staleProbe = false;
     withFileLock(store.root, `record-${id}`, () => {
       const fresh = store.findById(id);
-      if (fresh && fresh.state === 'active') {
-        store.updateItem({ ...fresh, last_verified: new Date().toISOString(), verified_with: 'probe', stale: undefined });
+      if (!fresh || fresh.state !== 'active') return;
+      const currentProbe = getProbe(fresh);
+      if (!currentProbe || currentProbe.cmd !== probe.cmd || currentProbe.hash !== probe.hash) {
+        staleProbe = true;
+        return;
       }
+      store.updateItem({ ...fresh, last_verified: new Date().toISOString(), verified_with: 'probe', stale: undefined });
     }, { waitMs: 10_000 });
+    if (staleProbe) {
+      return {
+        id,
+        status: 'drifted',
+        message: `PROBE CHANGED ${id} — the record's probe was replaced concurrently while \`${probe.cmd}\` was running; re-run \`memspec probe ${id}\`.`,
+      };
+    }
     return { id, status: 'ok', message: `PROBE OK ${id} — \`${probe.cmd}\` output unchanged (${probe.hash.substring(0, 12)})` };
   }
   if (result.status === 'drifted') {

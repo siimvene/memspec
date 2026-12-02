@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { execSync } from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { canonicalize } from './anchors.js';
@@ -104,8 +104,30 @@ export function hashProbeCommand(cmd: string, storeRoot?: string): string {
   return createHash('sha256').update(payload).digest('hex');
 }
 
+/**
+ * Verify a file or directory is non-symlink, owned by the current user (on
+ * POSIX), and not group/world-writable. Fail closed when any check fails so
+ * another local user on a shared host cannot plant or alter probe-trust.json.
+ */
+function isOwnedPrivateEntry(target: string, kind: 'file' | 'dir'): boolean {
+  try {
+    const st = lstatSync(target);
+    if (st.isSymbolicLink()) return false;
+    if (kind === 'file' && !st.isFile()) return false;
+    if (kind === 'dir' && !st.isDirectory()) return false;
+    if (typeof process.getuid === 'function' && st.uid !== process.getuid()) return false;
+    if ((st.mode & 0o022) !== 0) return false; // group- or world-writable
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function readTrustfile(trustPath: string): string[] {
   if (!existsSync(trustPath)) return [];
+  if (!isOwnedPrivateEntry(dirname(trustPath), 'dir') || !isOwnedPrivateEntry(trustPath, 'file')) {
+    return []; // untrusted ownership/permissions/symlink; fail closed
+  }
   try {
     const parsed = JSON.parse(readFileSync(trustPath, 'utf8'));
     return Array.isArray(parsed?.trusted) ? parsed.trusted.filter((h: unknown) => typeof h === 'string') : [];
@@ -170,6 +192,9 @@ export function trustProbeCommand(storeRoot: string, cmd: string): void {
   const trustPath = probeTrustfilePath();
   const dir = dirname(trustPath);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (!isOwnedPrivateEntry(dir, 'dir')) {
+    throw new Error(`refusing to write probe trustfile in untrusted directory ${dir} (must be user-owned, non-symlink, not group/world-writable)`);
+  }
   withTrustfileLock(trustPath, () => {
     const trusted = new Set(readTrustfile(trustPath));
     trusted.add(hashProbeCommand(cmd, storeRoot));

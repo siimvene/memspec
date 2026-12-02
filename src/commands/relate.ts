@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { effectiveSourceKind, operatorOverMcpError, sourceForChannel, type WriteChannel } from '../lib/source.js';
 import { CompositeStore } from '../lib/composite-store.js';
-import { withFileLock, withFileLocks } from '../lib/lock.js';
+import { withFileLock, withStoreLocks } from '../lib/lock.js';
 import { MemspecStore } from '../lib/store.js';
 import type { MemoryItem } from '../lib/types.js';
 
@@ -116,10 +116,19 @@ export function runRelate(options: RelateOptions): RelateResult {
   const { store, view } = writableStoreFor(options.cwd, options.from);
   if (!store.findById(options.from)) throw new Error(`Memory not found: ${options.from}`);
 
-  // Lock both endpoints in canonical sorted order so concurrent cross-record
-  // relate calls (e.g. A distinct_from B vs B supports A) serialize without
-  // violating distinctFromExclusion or deadlocking.
-  return withFileLocks(store.root, [`record-${options.from}`, `record-${options.to}`], () => relateInStore(store, view, options, type), { waitMs: 10_000 });
+  // Lock both endpoints in their respective owning stores (in canonical sorted
+  // order) so concurrent cross-record relate calls — even across two writable
+  // layers — serialize without violating distinctFromExclusion or deadlocking.
+  const toLayer = view.layerForId(options.to);
+  const lockTargets: Array<{ storeRoot: string; key: string }> = [
+    { storeRoot: store.root, key: `record-${options.from}` },
+  ];
+  if (toLayer && toLayer.writable) {
+    lockTargets.push({ storeRoot: toLayer.store.root, key: `record-${options.to}` });
+  } else {
+    lockTargets.push({ storeRoot: store.root, key: `record-${options.to}` });
+  }
+  return withStoreLocks(lockTargets, () => relateInStore(store, view, options, type), { waitMs: 10_000 });
 }
 
 function relateInStore(store: MemspecStore, view: CompositeStore, options: RelateOptions, type: RelationType): RelateResult {

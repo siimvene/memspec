@@ -9,6 +9,7 @@
 // Triggers once per session to avoid nagging on every commit.
 // Configurable via .memspec/config.yaml consolidation.trigger and .frequency.
 
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
@@ -117,7 +118,7 @@ process.stdin.on('end', () => {
       if (!isTrustedDir(STATE_DIR)) {
         process.exit(0);
       }
-      const safeSessionId = String(sessionId).replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 128);
+      const safeSessionId = crypto.createHash('sha256').update(String(sessionId)).digest('hex').slice(0, 32);
       const stateFile = path.join(STATE_DIR, `${safeSessionId}.json`);
       if (fs.existsSync(stateFile)) {
         // Already triggered this session

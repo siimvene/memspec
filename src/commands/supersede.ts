@@ -258,6 +258,15 @@ function crossLayerTarget(composite: CompositeStore, targetId: string, options: 
       return withSupersedeLock(local.store.root, targetId, () =>
         withFileLock(local.store.root, CLAIM_WRITE_LOCK, () =>
           withFileLock(local.store.root, `record-${targetId}`, () => {
+            // Re-validate the pending promotion inside the lock so a concurrent
+            // retraction cannot leave `superseded_by` pointing at a dead record.
+            const livePending = composite.pendingPromotions({ fresh: true }).get(targetId);
+            if (!livePending) {
+              throw new Error(
+                `"${targetId}" lives in read-only store layer '${owner.name}' (${owner.store.root}) and has no active local replacement; ` +
+                  'retraction refused.',
+              );
+            }
             const freshDup = local.store.findById(targetId);
             if (!freshDup || freshDup.state !== 'active') {
               throw new Error(`Item "${targetId}" is ${freshDup?.state ?? 'missing'}, not active`);
@@ -265,19 +274,19 @@ function crossLayerTarget(composite: CompositeStore, targetId: string, options: 
             const reason = assertSupersedable(freshDup, options.overrideOperator ?? false, options.reason, options.channel);
             const { source, claimed } = sourceForChannel(options.source ?? 'unknown', options.channel);
             freshDup.state = 'superseded';
-            freshDup.superseded_by = pending.id;
+            freshDup.superseded_by = livePending.id;
             freshDup.supersede_reason = reason;
             markSuperseded(freshDup, 'replace');
             local.store.moveToArchive(freshDup, 'superseded');
             appendOutcome(local.store.root, targetId, 'corrected', { source, note: reason });
             return {
-              survivor_id: pending.id,
+              survivor_id: livePending.id,
               superseded_ids: [targetId],
               reason,
               pending_promotion: { layer: owner.name, target_id: targetId },
               ...(claimed ? { source_warning: sourceDowngradeWarning(claimed, source) } : {}),
               message:
-                `Archived orphaned local duplicate ${targetId} in layer '${local.name}' (already superseded in view by ${pending.id}; read-only layer '${owner.name}' untouched)\n` +
+                `Archived orphaned local duplicate ${targetId} in layer '${local.name}' (already superseded in view by ${livePending.id}; read-only layer '${owner.name}' untouched)\n` +
                 `Reason: ${reason}`,
             };
           }, { waitMs: 10_000 }), { waitMs: 10_000 }),

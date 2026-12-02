@@ -424,3 +424,23 @@ test('Codex regression: sweep skips a record that was verified while awaiting in
   assert.match(out, /No stale items to sweep/);
   assert.equal(store.findById(rec.id)?.state, 'active');
 });
+
+test('Codex R2 regression: world/group-writable probe trustfile is rejected (fails closed)', async () => {
+  const { chmodSync } = await import('node:fs');
+  const dir = await makeTempProject();
+  const trustDir = await makeTempProject();
+  const trustfile = join(trustDir, 'trust.json');
+  process.env.MEMSPEC_PROBE_TRUST_FILE = trustfile;
+  try {
+    new MemspecStore(dir).init();
+    writeFileSync(join(dir, 'val.txt'), 'ok\n');
+    const rec = runRemember('fact', 'Perm check probe', { cwd: dir, body: 'Body', source: 'agent' });
+    runProbe(rec.id, { cwd: dir, set: 'cat val.txt' });
+    assert.equal(runProbe(rec.id, { cwd: dir }).status, 'ok');
+    chmodSync(trustfile, 0o666);
+    const untrusted = runProbe(rec.id, { cwd: dir });
+    assert.equal(untrusted.status, 'untrusted');
+  } finally {
+    delete process.env.MEMSPEC_PROBE_TRUST_FILE;
+  }
+});

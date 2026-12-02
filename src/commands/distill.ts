@@ -374,9 +374,14 @@ function runReduceLocked(root: string, localDir: string, stateFile: string, opti
 
   if (!options.dryRun) {
     // Unclaimed digests stay out of `covered` so they route once claims exist.
+    // Only advance the 6-day cooldown timestamp when something was actually
+    // routed — holding everything local must not suppress routing once a claim
+    // or writable layer appears.
     const routedKeys = [...byStore.values()].flat().map((d) => d.key);
-    state.reduced = { at: now.toISOString(), covered: [...covered, ...routedKeys] };
-    saveState(stateFile, state);
+    if (routedKeys.length > 0) {
+      state.reduced = { at: now.toISOString(), covered: [...covered, ...routedKeys] };
+      saveState(stateFile, state);
+    }
   }
   const unclaimedNote = unclaimed.length
     ? `; ${unclaimed.length} unclaimed session(s) held local (no store claims their cwd)`
