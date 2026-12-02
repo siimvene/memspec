@@ -238,7 +238,7 @@ field/state names into this v0.3+ shape before validation.
 
 - **Type:** object { cmd, hash }
 - **Required:** no
-- **Description:** A shell command plus the sha256 of its baseline stdout; a re-run whose output hashes differently marks the record drifted. Executes only via explicit `memspec probe`, gated by the machine-local trustfile (`.probe-trust.json`) — never on a read path and never inside `verify`, because record content is untrusted and the command shells out.
+- **Description:** A shell command plus the sha256 of its baseline stdout; a re-run whose output hashes differently marks the record drifted. Executes only via explicit `memspec probe`, gated by the machine-local trustfile outside the store (`~/.local/state/memspec/probe-trust.json`, overridable via `XDG_STATE_HOME` / `MEMSPEC_PROBE_TRUST_FILE`) — never on a read path and never inside `verify`, because record content is untrusted and the command shells out.
 
 ## Supporting types
 

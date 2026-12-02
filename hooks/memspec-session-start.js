@@ -74,7 +74,9 @@ function pendingDreamNotice(memspecRoot, storeLabel) {
       .sort()
       .map((f) => ({ name: f, body: fs.readFileSync(path.join(dreamDir, f), 'utf8') }));
 
-    const failed = files.filter((d) => /^_Status: FAILED/m.test(d.body));
+    const failed = files.filter(
+      (d) => /^_Status: FAILED/m.test(d.body) && !/^_?Reviewed:/im.test(d.body)
+    );
     const pending = files.filter(
       (d) => !/^_Status: FAILED/m.test(d.body) && !/^_?Reviewed:/im.test(d.body)
     );

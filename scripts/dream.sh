@@ -83,12 +83,36 @@ trap 'rm -f "$PROMPT_FILE"' EXIT
 mkdir -p "$OUT_DIR"
 
 # Gather inputs (capped to keep prompt size manageable)
-RECENT_FILES=$(find "$ROOT/memory" "$ROOT/observations" -name "*.md" -mtime -"$DAYS" 2>/dev/null | head -40)
+RECENT_FILES=$(find "$ROOT/memory" "$ROOT/observations" -name "*.md" -mtime -"$DAYS" 2>/dev/null | sort -u | head -40)
 RECENT_LOG=""
 if [ -d "$ROOT/.git" ] || git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1; then
-  RECENT_LOG=$(git -C "$ROOT" log --since="$DAYS days ago" --pretty=format:"%h %ad %s" --date=short 2>/dev/null || true)
+  RAW_LOG=$(git -C "$ROOT" log --since="$DAYS days ago" --pretty=format:"%h %ad %s" --date=short 2>/dev/null || true)
+  AUTO_RE='^[0-9a-f]+ [0-9]{4}-[0-9]{2}-[0-9]{2} memspec: session writes [0-9]{4}-[0-9]{2}-[0-9]{2}T'
+  SESSION_WRITES_N=$(printf '%s\n' "$RAW_LOG" | grep -Ec "$AUTO_RE" 2>/dev/null || true)
+  SESSION_WRITES_N="${SESSION_WRITES_N:-0}"
+  FILTERED_LOG=$(printf '%s\n' "$RAW_LOG" | grep -Ev "$AUTO_RE" 2>/dev/null || true)
+  FILTERED_TOTAL=$(printf '%s\n' "$FILTERED_LOG" | grep -c . 2>/dev/null || true)
+  RECENT_LOG=$(printf '%s\n' "$FILTERED_LOG" | head -120)
+  if [ "$SESSION_WRITES_N" -gt 0 ] 2>/dev/null || [ "${FILTERED_TOTAL:-0}" -gt 120 ] 2>/dev/null; then
+    RECENT_LOG=$(printf '%s\n(%s session-writes auto-commits omitted; showing up to 120 of %s remaining commits)' "$RECENT_LOG" "$SESSION_WRITES_N" "${FILTERED_TOTAL:-0}")
+  fi
 fi
-STALE_FILES=$(grep -rl "^stale: true" "$ROOT/memory" "$ROOT/observations" 2>/dev/null | grep -v "$ROOT/archive" | head -15 || true)
+# Staleness is computed at read time from check_by (never persisted as `stale: true`
+# in frontmatter), so resolve top stale IDs via `memspec sweep --dry-run`.
+STALE_FILES=""
+STALE_IDS=""
+if command -v memspec >/dev/null 2>&1; then
+  STALE_IDS=$(MEMSPEC_ROOT="$ROOT" memspec sweep --dry-run --cwd "$ROOT" 2>/dev/null | sed -n 's/^  \(ms_[0-9A-Za-z]*\) |.*/\1/p' | head -15 || true)
+elif command -v node >/dev/null 2>&1 && [ -f "$SCRIPT_DIR/../dist/cli.js" ]; then
+  STALE_IDS=$(MEMSPEC_ROOT="$ROOT" node "$SCRIPT_DIR/../dist/cli.js" sweep --dry-run --cwd "$ROOT" 2>/dev/null | sed -n 's/^  \(ms_[0-9A-Za-z]*\) |.*/\1/p' | head -15 || true)
+fi
+for sid in $STALE_IDS; do
+  match=$(find "$ROOT/memory" "$ROOT/observations" -name "${sid}.md" 2>/dev/null | head -1)
+  if [ -n "$match" ]; then
+    STALE_FILES="${STALE_FILES}${STALE_FILES:+
+}${match}"
+  fi
+done
 # Experience digests from transcript ingestion (`memspec reduce`), if any
 DIGEST_FILES=$(find "$ROOT/digests" -name "*.md" -mtime -"$DAYS" 2>/dev/null | head -5 || true)
 

@@ -3,7 +3,9 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSy
 import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { loadConfig } from '../lib/config.js';
+import { withFileLock } from '../lib/lock.js';
 import { claimsOf, matchesClaim, resolveLayerPath } from '../lib/registry.js';
+import { redactSecretPatterns } from '../lib/secrets.js';
 import { MemspecStore } from '../lib/store.js';
 import type { TrajectoryRecord } from './normalize.js';
 
@@ -48,22 +50,8 @@ const LLM_TIMEOUT_MS = 180_000;
 const MAX_FAILURES = 3;
 const REDUCE_MIN_DAYS = 6;
 
-const REDACT_PATTERNS: RegExp[] = [
-  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
-  /\b(sk|pk)-[A-Za-z0-9_-]{16,}\b/g,
-  /\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g,
-  /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g,
-  /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g,
-  /\bAKIA[0-9A-Z]{16}\b/g,
-  /\beyJ[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, // JWT
-  /\b(password|passwd|secret|token|api[_-]?key)\s*[=:]\s*['"]?[^\s'"]{8,}/gi,
-  /\bBearer\s+[A-Za-z0-9._-]{20,}\b/g,
-];
-
 export function redactSecrets(text: string): string {
-  let out = text;
-  for (const re of REDACT_PATTERNS) out = out.replace(re, '[REDACTED]');
-  return out;
+  return redactSecretPatterns(text);
 }
 
 interface IngestState {
@@ -86,9 +74,20 @@ function loadState(stateFile: string): IngestState {
   }
 }
 
-function saveState(stateFile: string, state: IngestState): void {
-  mkdirSync(join(stateFile, '..'), { recursive: true });
-  writeFileSync(stateFile, JSON.stringify(state, null, 1));
+function saveStateSection<K extends keyof IngestState>(
+  storeRoot: string,
+  stateFile: string,
+  key: K,
+  value: IngestState[K],
+): void {
+  // Serialize read-merge-write on shared local/state.json so concurrent
+  // normalize / distill / reduce runs never clobber each other's watermarks.
+  withFileLock(storeRoot, 'ingest-state', () => {
+    const current = loadState(stateFile);
+    current[key] = value;
+    mkdirSync(join(stateFile, '..'), { recursive: true });
+    writeFileSync(stateFile, JSON.stringify(current, null, 1));
+  }, { waitMs: 10_000 });
 }
 
 function listTrajectories(localDir: string): Array<{ source: string; sessionId: string; file: string }> {
@@ -170,7 +169,7 @@ function trajectoryToPrompt(records: TrajectoryRecord[]): string {
 
 function runLlm(prompt: string): { ok: boolean; output: string } {
   const bin = process.env.MEMSPEC_DISTILL_BIN || process.env.MEMSPEC_LLM_BIN || 'claude';
-  const args = (process.env.MEMSPEC_DISTILL_ARGS ?? '--model haiku -p').split(' ').filter(Boolean);
+  const args = (process.env.MEMSPEC_DISTILL_ARGS ?? '--model haiku -p').trim().split(/\s+/).filter(Boolean);
   const child = spawnSync(bin, args, { input: prompt, encoding: 'utf8', timeout: LLM_TIMEOUT_MS });
   if (child.error || child.status !== 0) {
     const detail = child.stderr?.trim() || child.stdout?.trim() || (child.error ? String(child.error) : `exit ${child.status}`);
@@ -180,7 +179,7 @@ function runLlm(prompt: string): { ok: boolean; output: string } {
 }
 
 export function runDistill(options: DistillOptions): string {
-  const { localDir, stateFile } = localPaths(options.cwd);
+  const { root, localDir, stateFile } = localPaths(options.cwd);
   const state = loadState(stateFile);
   state.distilled = state.distilled || {};
 
@@ -246,13 +245,20 @@ export function runDistill(options: DistillOptions): string {
     if (options.verbose) lines.push(`${key}: distilled`);
   }
 
-  if (!options.dryRun) saveState(stateFile, state);
+  if (!options.dryRun) saveStateSection(root, stateFile, 'distilled', state.distilled);
   lines.push(`distilled ${done}, skipped ${skipped}, failed ${failed}, up-to-date ${already}${options.dryRun ? ' (dry-run)' : ''}`);
   return lines.join('\n');
 }
 
 export function runReduce(options: ReduceOptions): string {
   const { root, localDir, stateFile } = localPaths(options.cwd);
+  if (options.dryRun) {
+    return runReduceLocked(root, localDir, stateFile, options);
+  }
+  return withFileLock(root, 'reduce', () => runReduceLocked(root, localDir, stateFile, options), { waitMs: 10_000 });
+}
+
+function runReduceLocked(root: string, localDir: string, stateFile: string, options: ReduceOptions): string {
   const state = loadState(stateFile);
 
   if (!options.force && state.reduced) {
@@ -288,19 +294,23 @@ export function runReduce(options: ReduceOptions): string {
   const host = hostname().split('.')[0];
 
   // Scope-claim routing: each digest goes to the store that claims its cwd
-  // (highest-priority claim wins); a session nobody claims stays local rather
-  // than crossing a sync boundary by default. When neither this store nor any
-  // configured layer declares claims, legacy behaviour holds: everything
-  // reduces into this store.
-  const registry: Array<{ root: string; priority: number; claims: string[] }> = [];
+  // (highest-priority claim wins). Read-only layers STAY in the registry so
+  // their claims are honoured (digests matching a read-only claim stay local
+  // instead of falling through to the personal/root store or mutating the
+  // read-only layer). Explicit layer paths use `{ walk: false }` (C1).
+  const registry: Array<{ root: string; priority: number; claims: string[]; writable: boolean }> = [];
+  let rootDeclaredReadOnly = false;
   for (const layer of loadConfig(root).stores ?? []) {
-    const layerRoot = new MemspecStore(resolveLayerPath(layer.path, join(root, '..'))).root;
+    const layerStore = new MemspecStore(resolveLayerPath(layer.path, join(root, '..')), { walk: false });
+    const layerRoot = layerStore.root;
+    if (layerRoot === root && !layer.writable) rootDeclaredReadOnly = true;
+    if (!layerStore.exists) continue;
     if (!registry.some((r) => r.root === layerRoot)) {
-      registry.push({ root: layerRoot, priority: layer.priority, claims: claimsOf(layerRoot) });
+      registry.push({ root: layerRoot, priority: layer.priority, claims: claimsOf(layerRoot), writable: layer.writable });
     }
   }
   if (!registry.some((r) => r.root === root)) {
-    registry.push({ root, priority: -1, claims: claimsOf(root) });
+    registry.push({ root, priority: -1, claims: claimsOf(root), writable: !rootDeclaredReadOnly });
   }
   registry.sort((a, b) => b.priority - a.priority);
   const claimsConfigured = registry.some((r) => r.claims.length > 0);
@@ -310,8 +320,9 @@ export function runReduce(options: ReduceOptions): string {
   for (const d of fresh) {
     const target = claimsConfigured
       ? registry.find((r) => r.claims.length > 0 && matchesClaim(r.claims, d.cwd))
-      : { root };
-    if (!target) {
+      : (!rootDeclaredReadOnly ? { root, writable: true } : undefined);
+    // Hold local if nobody claims this cwd OR the claiming layer is read-only.
+    if (!target || !target.writable) {
       unclaimed.push(d);
       continue;
     }
@@ -321,6 +332,8 @@ export function runReduce(options: ReduceOptions): string {
   }
 
   const outputs: string[] = [];
+  const committedKeys = new Set(covered);
+  let routedAny = false;
   for (const [storeRoot, digests] of byStore) {
     const byCwd = new Map<string, typeof fresh>();
     for (const d of digests) {
@@ -342,19 +355,46 @@ export function runReduce(options: ReduceOptions): string {
       }
     }
     const outDir = join(storeRoot, 'digests');
-    const outFile = join(outDir, `${period}-${host}.md`);
-    if (!options.dryRun) {
+    let outFile = join(outDir, `${period}-${host}.md`);
+    if (options.dryRun) {
+      if (existsSync(outFile)) {
+        let suffix = 2;
+        while (existsSync(join(outDir, `${period}-${host}-${suffix}.md`))) suffix++;
+        outFile = join(outDir, `${period}-${host}-${suffix}.md`);
+      }
+    } else {
       mkdirSync(outDir, { recursive: true });
-      writeFileSync(outFile, parts.join('\n'));
+      const payload = parts.join('\n');
+      let suffix = 1;
+      for (;;) {
+        outFile = suffix === 1
+          ? join(outDir, `${period}-${host}.md`)
+          : join(outDir, `${period}-${host}-${suffix}.md`);
+        try {
+          writeFileSync(outFile, payload, { flag: 'wx' });
+          break;
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+            suffix++;
+            continue;
+          }
+          throw err;
+        }
+      }
+      // Checkpoint covered keys immediately after each store's file lands so a
+      // failure on a later store cannot cause already-written sessions to
+      // duplicate on retry, while preserving the prior `at` timestamp until all
+      // stores complete (so retries are never blocked by the 6-day cooldown).
+      for (const d of digests) committedKeys.add(d.key);
+      routedAny = true;
+      state.reduced = { at: state.reduced?.at ?? new Date(0).toISOString(), covered: [...committedKeys] };
+      saveStateSection(root, stateFile, 'reduced', state.reduced);
     }
     outputs.push(`${digests.length} -> ${outFile}`);
   }
-
-  if (!options.dryRun) {
-    // Unclaimed digests stay out of `covered` so they route once claims exist.
-    const routedKeys = [...byStore.values()].flat().map((d) => d.key);
-    state.reduced = { at: now.toISOString(), covered: [...covered, ...routedKeys] };
-    saveState(stateFile, state);
+  if (!options.dryRun && routedAny) {
+    state.reduced = { at: now.toISOString(), covered: [...committedKeys] };
+    saveStateSection(root, stateFile, 'reduced', state.reduced);
   }
   const unclaimedNote = unclaimed.length
     ? `; ${unclaimed.length} unclaimed session(s) held local (no store claims their cwd)`

@@ -15,6 +15,7 @@ export const REPO_ROOT = resolve(__dirname, '..');
 // (mode 0700, unique name), so no other process or earlier run can plant a
 // config there for init to write into.
 const NO_CLAUDE_CONFIG_DIR = join(mkdtempSync(join(tmpdir(), 'memspec-test-')), 'no-claude-config');
+const TEST_PROBE_TRUST_FILE = join(mkdtempSync(join(tmpdir(), 'memspec-probe-trust-')), 'probe-trust.json');
 
 export async function makeTempProject(): Promise<string> {
   return mkdtemp(join(tmpdir(), 'memspec-'));
@@ -43,6 +44,8 @@ export async function runCli(
         // HOME never auto-detects ~/.codex, ~/.cursor, ... and wires them; a
         // harness test passes --harness or its own MEMSPEC_HARNESS.
         MEMSPEC_HARNESS: 'claude',
+        // Isolate probe trustfile from the developer's real machine-local state.
+        MEMSPEC_PROBE_TRUST_FILE: TEST_PROBE_TRUST_FILE,
         // Overrides land last so a test can redirect HOME — and with it the
         // `--store global` target — away from the operator's real store.
         ...env,

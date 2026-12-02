@@ -3,7 +3,7 @@ import { getDecayDays, loadConfig } from '../lib/config.js';
 import { appendOutcome } from '../lib/outcomes.js';
 import { effectiveSourceKind, sourceDowngradeWarning, sourceForChannel } from '../lib/source.js';
 import { assertKnownScope } from '../lib/scope.js';
-import { withFileLock } from '../lib/lock.js';
+import { withFileLock, withFileLocks } from '../lib/lock.js';
 import { claimShape, claimTokens, tokenWeight } from '../lib/similarity.js';
 import {
   CLAIM_WRITE_LOCK,
@@ -240,18 +240,90 @@ function inheritedScope(contributors: MemoryItem[]): string | undefined {
 function crossLayerTarget(composite: CompositeStore, targetId: string, options: SupersedeOptions): SupersedeResult | null {
   const owner = composite.layerForId(targetId);
   if (!owner || owner.writable) return null;
-  const body = options.body;
-  if (body === undefined || body === null) return null;
-  if ((options.mergeFrom ?? []).some((id) => id !== targetId)) return null;
   const writable = composite.layers.filter((l) => l.writable);
   if (writable.length !== 1) return null;
   const local = writable[0];
+
+  // Retraction or replacement when the read-only copy is ALREADY archived
+  // (`state !== 'active'`) while an orphaned active duplicate still lives in
+  // the local writable layer: let the caller supersede/retract the local copy
+  // directly (read-only layer untouched).
+  const readOnlyTarget = owner.store.findById(targetId);
+  const localDup = local.store.exists ? local.store.findById(targetId) : null;
+  if (readOnlyTarget && readOnlyTarget.state !== 'active' && localDup && localDup.state === 'active') {
+    const recordLocks = [targetId, ...(options.mergeFrom ?? [])].map((id) => `record-${id}`);
+    return withFileLock(
+      local.store.root,
+      CLAIM_WRITE_LOCK,
+      () => withFileLocks(local.store.root, recordLocks, () => supersedeInStore(local.store, composite, targetId, options), { waitMs: 10_000 }),
+      { waitMs: 10_000 },
+    );
+  }
+
+  // Retraction of an orphaned local duplicate whose read-only twin is ALREADY
+  // superseded in this view (e.g. a promoted record that left an active copy
+  // behind in the writable layer): archive the local duplicate without
+  // touching the read-only layer.
+  const body = options.body;
+  if ((body === undefined || body === null) && !(options.mergeFrom ?? []).some((id) => id !== targetId)) {
+    const pending = localDup && localDup.state === 'active'
+      ? composite.pendingPromotions({ fresh: true }).get(targetId)
+      : undefined;
+    if (localDup && pending) {
+      return withSupersedeLock(local.store.root, targetId, () =>
+        withFileLock(local.store.root, CLAIM_WRITE_LOCK, () =>
+          withFileLock(local.store.root, `record-${targetId}`, () => {
+            // Re-validate the pending promotion inside the lock so a concurrent
+            // retraction cannot leave `superseded_by` pointing at a dead record.
+            const livePending = composite.pendingPromotions({ fresh: true }).get(targetId);
+            if (!livePending) {
+              throw new Error(
+                `"${targetId}" lives in read-only store layer '${owner.name}' (${owner.store.root}) and has no active local replacement; ` +
+                  'retraction refused.',
+              );
+            }
+            const freshDup = local.store.findById(targetId);
+            if (!freshDup || freshDup.state !== 'active') {
+              throw new Error(`Item "${targetId}" is ${freshDup?.state ?? 'missing'}, not active`);
+            }
+            const reason = assertSupersedable(freshDup, options.overrideOperator ?? false, options.reason, options.channel);
+            const { source, claimed } = sourceForChannel(options.source ?? 'unknown', options.channel);
+            freshDup.state = 'superseded';
+            freshDup.superseded_by = livePending.id;
+            freshDup.supersede_reason = reason;
+            markSuperseded(freshDup, 'replace');
+            local.store.moveToArchive(freshDup, 'superseded');
+            appendOutcome(local.store.root, targetId, 'corrected', { source, note: reason });
+            return {
+              survivor_id: livePending.id,
+              superseded_ids: [targetId],
+              reason,
+              pending_promotion: { layer: owner.name, target_id: targetId },
+              ...(claimed ? { source_warning: sourceDowngradeWarning(claimed, source) } : {}),
+              message:
+                `Archived orphaned local duplicate ${targetId} in layer '${local.name}' (already superseded in view by ${livePending.id}; read-only layer '${owner.name}' untouched)\n` +
+                `Reason: ${reason}`,
+            };
+          }, { waitMs: 10_000 }), { waitMs: 10_000 }),
+      );
+    }
+    return null;
+  }
+
+  if (body === undefined || body === null) return null;
+  if ((options.mergeFrom ?? []).some((id) => id !== targetId)) return null;
 
   const target = owner.store.findById(targetId);
   if (!target) return null;
   local.store.init();
   return withSupersedeLock(local.store.root, targetId, () =>
-    withFileLock(local.store.root, CLAIM_WRITE_LOCK, () => writeCrossLayerReplacement(composite, owner, local, target, body, options), { waitMs: 10_000 }),
+    withFileLock(local.store.root, CLAIM_WRITE_LOCK, () =>
+      withFileLock(local.store.root, `record-${targetId}`, () =>
+        writeCrossLayerReplacement(composite, owner, local, target, body, options),
+        { waitMs: 10_000 },
+      ),
+      { waitMs: 10_000 },
+    ),
   );
 }
 
@@ -294,6 +366,14 @@ function writeCrossLayerReplacement(
   }
   const reason = assertSupersedable(target, options.overrideOperator ?? false, options.reason, options.channel);
 
+  // If an identical active local copy also exists in the writable layer,
+  // authorize archiving it BEFORE writing the replacement (e.g. an
+  // operator-sourced local record must never be archived over MCP).
+  const localDup = local.store.findById(targetId);
+  const localDupReason = localDup && localDup.state === 'active'
+    ? assertSupersedable(localDup, options.overrideOperator ?? false, options.reason, options.channel)
+    : undefined;
+
   // Scope is validated against the store the record is written to.
   const explicitScope = options.scope !== undefined
     ? assertKnownScope(loadConfig(local.store.root).scopes, options.scope, () => local.store.scopesInUse())
@@ -335,6 +415,13 @@ function writeCrossLayerReplacement(
   }
 
   local.store.writeItem(replacement);
+  if (localDup && localDup.state === 'active' && localDupReason !== undefined) {
+    localDup.state = 'superseded';
+    localDup.superseded_by = newId;
+    localDup.supersede_reason = localDupReason;
+    markSuperseded(localDup, 'replace');
+    local.store.moveToArchive(localDup, 'superseded');
+  }
   appendOutcome(local.store.root, targetId, 'corrected', { source, note: reason });
 
   return {
@@ -378,9 +465,16 @@ export function runSupersede(targetId: string, options: SupersedeOptions): Super
     throw new Error(`Memory item "${targetId}" not found`);
   }
   // Every branch changes what the tombstone reads (a new claim, an archived
-  // record): the store-wide claim-write lock `remember` holds serializes the
-  // two, so a remember's check cannot interleave with a supersede's write.
-  return withFileLock(store.root, CLAIM_WRITE_LOCK, () => supersedeInStore(store, composite, targetId, options), { waitMs: 10_000 });
+  // record) and modifies/archives target + mergeFrom records. Lock ordering is
+  // strictly CLAIM_WRITE_LOCK -> sorted record-<id> locks, serializing cleanly
+  // with remember AND with single-record writers (verify/anchor/probe/relate/reconcile).
+  const recordLocks = [targetId, ...(options.mergeFrom ?? [])].map((id) => `record-${id}`);
+  return withFileLock(
+    store.root,
+    CLAIM_WRITE_LOCK,
+    () => withFileLocks(store.root, recordLocks, () => supersedeInStore(store, composite, targetId, options), { waitMs: 10_000 }),
+    { waitMs: 10_000 },
+  );
 }
 
 /** The check + write half of `runSupersede`, run under the store's claim-write lock. */

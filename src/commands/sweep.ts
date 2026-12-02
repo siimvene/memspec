@@ -1,6 +1,9 @@
 import { createInterface } from 'node:readline/promises';
 import { readFile } from 'node:fs/promises';
-import { MemspecStore } from '../lib/store.js';
+import { CompositeStore } from '../lib/composite-store.js';
+import { withFileLock } from '../lib/lock.js';
+import { isItemStale } from '../lib/store.js';
+import { CLAIM_WRITE_LOCK } from '../lib/tombstone.js';
 
 export interface SweepOptions {
   cwd?: string;
@@ -43,8 +46,25 @@ function parseAnswers(raw: string): { answers: Map<string, string>; warnings: st
  * Deliberately CLI-only: removal is an operator act, not an agent surface.
  */
 export async function runSweep(options: SweepOptions): Promise<string> {
-  const store = new MemspecStore(options.cwd);
+  // Resolve the exact same writable store for both --dry-run and real sweep so
+  // preview and execution never disagree on which layer's records are targeted.
+  const store = CompositeStore.resolveWritableWithDefaults(options.cwd).layer.store;
   const candidates = store.loadActive().filter((item) => item.stale === true);
+
+  // Archive raw records (via findById inside CLAIM_WRITE_LOCK -> record-<id>)
+  // and re-check staleness inside the lock so sweep neither bakes computed
+  // `stale: true` into archive/ nor retires a record verified while awaiting input.
+  const retireItem = (id: string): boolean => withFileLock(
+    store.root,
+    CLAIM_WRITE_LOCK,
+    () => withFileLock(store.root, `record-${id}`, () => {
+      const raw = store.findById(id);
+      if (!raw || raw.state !== 'active' || !isItemStale(raw)) return false;
+      store.moveToArchive(raw, 'retired');
+      return true;
+    }, { waitMs: 10_000 }),
+    { waitMs: 10_000 },
+  );
 
   if (candidates.length === 0) {
     return 'No stale items to sweep.';
@@ -75,8 +95,7 @@ export async function runSweep(options: SweepOptions): Promise<string> {
       lines.push(`  ${item.id} | source: ${item.source} | check_by: ${item.check_by}`);
       const answer = answers.get(item.id) ?? 'n';
       if (answer === 'y' || answer === 'yes') {
-        store.moveToArchive(item, 'retired');
-        retired++;
+        if (retireItem(item.id)) retired++;
       }
     }
     lines.push(`\nRetired ${retired} of ${candidates.length} stale item(s) (${candidates.length} reviewed).`);
@@ -99,8 +118,7 @@ export async function runSweep(options: SweepOptions): Promise<string> {
       }
       if (answer === 'q') break;
       if (answer === 'y' || answer === 'yes') {
-        store.moveToArchive(item, 'retired');
-        retired++;
+        if (retireItem(item.id)) retired++;
       }
     }
   } finally {

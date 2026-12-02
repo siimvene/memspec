@@ -79,7 +79,7 @@ export const memoryFrontmatterSchema = z.object({
     cmd: z.string().describe('Shell command executed from the project root when the probe is re-run.'),
     hash: z.string().describe('sha256 (hex) of the command stdout at baseline time.'),
   }).optional()
-    .describe('A shell command plus the sha256 of its baseline stdout; a re-run whose output hashes differently marks the record drifted. Executes only via explicit `memspec probe`, gated by the machine-local trustfile (`.probe-trust.json`) — never on a read path and never inside `verify`, because record content is untrusted and the command shells out.'),
+    .describe('A shell command plus the sha256 of its baseline stdout; a re-run whose output hashes differently marks the record drifted. Executes only via explicit `memspec probe`, gated by the machine-local trustfile outside the store (`~/.local/state/memspec/probe-trust.json`, overridable via `XDG_STATE_HOME` / `MEMSPEC_PROBE_TRUST_FILE`) — never on a read path and never inside `verify`, because record content is untrusted and the command shells out.'),
   supersedes: z.array(z.string()).optional()
     .describe('Ids this record replaces (renamed from `corrects`; now an array to support N→1 merges).'),
   superseded_by: z.string().optional()

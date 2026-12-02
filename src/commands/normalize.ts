@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { withFileLock } from '../lib/lock.js';
 import { MemspecStore } from '../lib/store.js';
 
 /**
@@ -297,8 +298,15 @@ export function runNormalize(options: NormalizeOptions): string {
   }
 
   if (!options.dryRun) {
-    mkdirSync(localDir, { recursive: true });
-    writeFileSync(stateFile, JSON.stringify(state, null, 1));
+    // Merge only the `normalized` section under the shared ingest-state lock so
+    // concurrent distill / reduce runs never lose their watermarks.
+    withFileLock(store.root, 'ingest-state', () => {
+      let current: Record<string, unknown> = {};
+      try { current = JSON.parse(readFileSync(stateFile, 'utf8')) as Record<string, unknown>; } catch { /* first run */ }
+      current.normalized = state.normalized;
+      mkdirSync(localDir, { recursive: true });
+      writeFileSync(stateFile, JSON.stringify(current, null, 1));
+    }, { waitMs: 10_000 });
   }
   lines.push(`normalized ${written}, unchanged ${skipped}, empty ${empty}${options.dryRun ? ' (dry-run)' : ''}`);
   return lines.join('\n');
