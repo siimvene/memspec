@@ -258,6 +258,17 @@ function getEnvValue(env, key, isWin) {
   return undefined;
 }
 
+function isLocalAbsolutePath(target, isWin, pathMod) {
+  if (!target || typeof target !== 'string') return false;
+  if (isWin) {
+    // Only local drive-letter absolute paths (e.g. C:\...); reject UNC shares
+    // (\\server\share) which can block fs.statSync past the 5s hook timeout,
+    // extended UNC paths, root-relative (\foo), and relative paths.
+    return /^[A-Za-z]:[\\/]/.test(target);
+  }
+  return pathMod.isAbsolute(target) && !target.startsWith('//');
+}
+
 // Resolve memspec's dist/cli.js so we can invoke it via `process.execPath`
 // without `shell: true` (fixes Windows `.cmd` shim ENOENT and stripped PATHs).
 function resolveCliScript(opts = {}) {
@@ -274,11 +285,11 @@ function resolveCliScript(opts = {}) {
 
   // 1. Active PATH entries containing a memspec shim/binary (so `npm i -g`
   //    upgrades take effect without re-running `memspec init`). Skip relative
-  //    entries so CWD is never trusted.
+  //    entries (never trust CWD) and UNC shares (never block on network I/O).
   const rawPath = getEnvValue(env, 'PATH', isWin) || '';
   for (const segment of rawPath.split(pathMod.delimiter)) {
     const dir = segment.trim().replace(/^"(.*)"$/, '$1');
-    if (!dir || !pathMod.isAbsolute(dir)) continue;
+    if (!isLocalAbsolutePath(dir, isWin, pathMod)) continue;
     const hasShim = (isWin && isFile(pathMod.join(dir, 'memspec.cmd'))) || isFile(pathMod.join(dir, 'memspec'));
     if (!hasShim) continue;
     candidates.push(pathMod.join(dir, 'node_modules', 'memspec', 'dist', 'cli.js'));
@@ -287,7 +298,7 @@ function resolveCliScript(opts = {}) {
 
   // 2. Sibling node_modules beside the running node executable (nvm-windows,
   //    standard Windows Node prefix, Scoop, fnm) and POSIX lib/node_modules.
-  if (execPath && pathMod.isAbsolute(execPath)) {
+  if (isLocalAbsolutePath(execPath, isWin, pathMod)) {
     const execDir = pathMod.dirname(execPath);
     candidates.push(pathMod.join(execDir, 'node_modules', 'memspec', 'dist', 'cli.js'));
     candidates.push(pathMod.join(execDir, '..', 'lib', 'node_modules', 'memspec', 'dist', 'cli.js'));
@@ -295,17 +306,17 @@ function resolveCliScript(opts = {}) {
 
   // 3. Default Windows npm global prefix (%APPDATA%\npm).
   const appData = isWin ? getEnvValue(env, 'APPDATA', true) : undefined;
-  if (appData && pathMod.isAbsolute(appData)) {
+  if (isLocalAbsolutePath(appData, true, pathMod)) {
     candidates.push(pathMod.join(appData, 'npm', 'node_modules', 'memspec', 'dist', 'cli.js'));
   }
 
   // 4. Stamped package dist/cli.js path written by `memspec init`.
-  if (typeof installedCliPath === 'string' && installedCliPath && pathMod.isAbsolute(installedCliPath)) {
+  if (isLocalAbsolutePath(installedCliPath, isWin, pathMod)) {
     candidates.push(installedCliPath);
   }
 
   // 5. Hook run directly out of the installed package or git checkout.
-  if (hookDir) {
+  if (hookDir && isLocalAbsolutePath(hookDir, isWin, pathMod)) {
     candidates.push(pathMod.resolve(hookDir, '..', 'dist', 'cli.js'));
   }
 

@@ -177,6 +177,7 @@ function isPlainNodeHook(hook: Pick<HookEntry, 'command' | 'args'>, hookPath: st
 export function installClaudeCodeHooks(
   env: NodeJS.ProcessEnv = process.env,
   home: string = homedir(),
+  sourceHooksDirOverride?: string,
 ): { messages: string[] } {
   const messages: string[] = [];
   const problem = claudeConfigDirProblem(env);
@@ -194,7 +195,7 @@ export function installClaudeCodeHooks(
     return { messages };
   }
 
-  const sourceHooksDir = findHooksDir();
+  const sourceHooksDir = sourceHooksDirOverride ?? findHooksDir();
   if (!sourceHooksDir) {
     messages.push(`Detected Claude Code at ${shownDir} but could not locate memspec hook scripts; skipped hook install`);
     return { messages };

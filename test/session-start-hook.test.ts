@@ -2,12 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { installClaudeCodeHooks } from '../src/commands/init.js';
-import { runRemember } from '../src/commands/remember.js';
 import { MemspecStore } from '../src/lib/store.js';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -183,29 +182,59 @@ test('spawnMemspec (posix): tries memspec first, falls back to node+cli.js only 
   assert.deepEqual(calls2, ['memspec']);
 });
 
-test('installClaudeCodeHooks stamps dist/cli.js and installed hook works with empty PATH', () => {
+test('resolveCliScript (win32): skips UNC shares and root-relative PATH entries without statting them', () => {
+  const probed: string[] = [];
+  const target = 'C:\\Users\\alice\\npm-global\\node_modules\\memspec\\dist\\cli.js';
+  const files = new Set(['C:\\Users\\alice\\npm-global\\memspec.cmd', target]);
+  const resolved = hookMod.resolveCliScript({
+    platform: 'win32',
+    env: { Path: '\\\\slow-server\\share\\bin;\\root-rel;.;C:\\Users\\alice\\npm-global' },
+    execPath: 'C:\\Program Files\\nodejs\\node.exe',
+    hookDir: 'C:\\Users\\alice\\.claude\\hooks',
+    installedCliPath: null,
+    isFile: (p: string) => {
+      probed.push(p);
+      return files.has(p);
+    },
+  });
+  assert.equal(resolved, target);
+  assert.equal(
+    probed.some((p) => p.startsWith('\\\\') || p.startsWith('\\root-rel') || p.startsWith('.')),
+    false,
+    `must not probe UNC or non-drive paths: ${probed.join(', ')}`,
+  );
+});
+
+test('installClaudeCodeHooks stamps dist/cli.js and installed hook works with empty PATH (no pre-built dist required)', () => {
   const dir = mkdtempSync(join(tmpdir(), 'memspec-hook-issue17-'));
   try {
     const home = join(dir, 'home');
     const claudeDir = join(home, '.claude');
     const projectDir = join(dir, 'project');
+    const pkgDir = join(dir, 'pkg');
+    const pkgHooksDir = join(pkgDir, 'hooks');
+    const pkgDistDir = join(pkgDir, 'dist');
     mkdirSync(claudeDir, { recursive: true });
     mkdirSync(projectDir, { recursive: true });
+    mkdirSync(pkgHooksDir, { recursive: true });
+    mkdirSync(pkgDistDir, { recursive: true });
+
+    copyFileSync(HOOK_PATH, join(pkgHooksDir, 'memspec-session-start.js'));
+    const stubCli = join(pkgDistDir, 'cli.js');
+    writeFileSync(
+      stubCli,
+      "process.stdout.write('## Active project memory\\n- Issue 17 hook empty PATH verification marker\\n');\n",
+      'utf8',
+    );
 
     const store = new MemspecStore(join(projectDir, '.memspec'));
     store.init();
-    runRemember('fact', 'Issue 17 hook empty PATH verification marker', {
-      cwd: projectDir,
-      body: 'Stamped dist/cli.js lets the hook run without memspec on PATH.',
-      source: 'test',
-    });
 
-    installClaudeCodeHooks({}, home);
+    installClaudeCodeHooks({}, home, pkgHooksDir);
     const installedHook = join(claudeDir, 'hooks', 'memspec-session-start.js');
     const hookSrc = readFileSync(installedHook, 'utf8');
-    const expectedCli = join(REPO_ROOT, 'dist', 'cli.js');
     assert.ok(
-      hookSrc.includes(`const INSTALLED_CLI_PATH = ${JSON.stringify(expectedCli)};`),
+      hookSrc.includes(`const INSTALLED_CLI_PATH = ${JSON.stringify(stubCli)};`),
       'installed hook should have stamped INSTALLED_CLI_PATH',
     );
 
