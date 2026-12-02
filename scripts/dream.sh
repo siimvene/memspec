@@ -87,9 +87,10 @@ RECENT_FILES=$(find "$ROOT/memory" "$ROOT/observations" -name "*.md" -mtime -"$D
 RECENT_LOG=""
 if [ -d "$ROOT/.git" ] || git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1; then
   RAW_LOG=$(git -C "$ROOT" log --since="$DAYS days ago" --pretty=format:"%h %ad %s" --date=short 2>/dev/null || true)
-  SESSION_WRITES_N=$(printf '%s\n' "$RAW_LOG" | grep -ic 'session writes' 2>/dev/null || true)
+  AUTO_RE='^[0-9a-f]+ [0-9]{4}-[0-9]{2}-[0-9]{2} memspec: session writes [0-9]{4}-[0-9]{2}-[0-9]{2}T'
+  SESSION_WRITES_N=$(printf '%s\n' "$RAW_LOG" | grep -Ec "$AUTO_RE" 2>/dev/null || true)
   SESSION_WRITES_N="${SESSION_WRITES_N:-0}"
-  FILTERED_LOG=$(printf '%s\n' "$RAW_LOG" | grep -iv 'session writes' 2>/dev/null || true)
+  FILTERED_LOG=$(printf '%s\n' "$RAW_LOG" | grep -Ev "$AUTO_RE" 2>/dev/null || true)
   FILTERED_TOTAL=$(printf '%s\n' "$FILTERED_LOG" | grep -c . 2>/dev/null || true)
   RECENT_LOG=$(printf '%s\n' "$FILTERED_LOG" | head -120)
   if [ "$SESSION_WRITES_N" -gt 0 ] 2>/dev/null || [ "${FILTERED_TOTAL:-0}" -gt 120 ] 2>/dev/null; then

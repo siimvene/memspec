@@ -13,15 +13,45 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 
-const uid = typeof process.getuid === 'function' ? process.getuid() : 'user';
-const STATE_DIR = path.join(os.tmpdir(), `memspec-hooks-${uid}`);
+const STATE_DIR = path.join(os.homedir(), '.local', 'state', 'memspec', 'hooks');
+
+function isTrustedDir(dir) {
+  try {
+    const st = fs.lstatSync(dir);
+    if (!st.isDirectory() || st.isSymbolicLink()) return false;
+    if (typeof process.getuid === 'function' && st.uid !== process.getuid()) return false;
+    if ((st.mode & 0o002) !== 0) return false; // world-writable
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isTrustedPointer(filePath) {
+  try {
+    const dir = path.dirname(filePath);
+    if (!isTrustedDir(dir)) return false;
+    const st = fs.lstatSync(filePath);
+    if (!st.isFile() || st.isSymbolicLink()) return false;
+    if (typeof process.getuid === 'function' && st.uid !== process.getuid()) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function findMemspecDir(startDir) {
+  const noWalk = process.env.MEMSPEC_NO_WALK === '1';
+  const home = path.resolve(os.homedir());
   let dir = path.resolve(startDir);
+  const startedInsideHome = dir === home || dir.startsWith(home + path.sep);
   for (;;) {
     const candidate = path.join(dir, '.memspec');
     if (fs.existsSync(candidate)) return candidate;
-    if (fs.existsSync(path.join(dir, '.memspec.yaml'))) return path.join(dir, '.memspec.yaml');
+    const pointer = path.join(dir, '.memspec.yaml');
+    if (fs.existsSync(pointer) && isTrustedPointer(pointer)) return pointer;
+    if (noWalk) return null;
+    if (startedInsideHome && dir === home) return null;
     const parent = path.dirname(dir);
     if (parent === dir) return null;
     dir = parent;
@@ -83,6 +113,9 @@ process.stdin.on('end', () => {
     if (frequency === 'once' && sessionId) {
       if (!fs.existsSync(STATE_DIR)) {
         fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
+      }
+      if (!isTrustedDir(STATE_DIR)) {
+        process.exit(0);
       }
       const safeSessionId = String(sessionId).replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 128);
       const stateFile = path.join(STATE_DIR, `${safeSessionId}.json`);

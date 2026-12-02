@@ -57,17 +57,18 @@ export class FtsIndex {
   /** Whether the schema needs to be created (true for in-memory or rebuilt cache). */
   readonly fresh: boolean;
 
-  constructor(cachePath?: string) {
+  constructor(cachePath?: string, options: { readOnly?: boolean } = {}) {
     if (cachePath) {
-      this.db = new Database(cachePath);
+      this.db = new Database(cachePath, options.readOnly ? { readonly: true } : undefined);
       const hasSchema = this.db
         .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='items'")
         .get() !== undefined;
       // A cache written by an older memspec has the right tables but not the
-      // right columns. mtime says it's fresh, so nothing else would catch it —
-      // drop and recreate, then let openOrBuild repopulate.
+      // right columns. In readOnly mode (cache probe before acquiring the
+      // rebuild lock) never mutate the live file — just report fresh=true so
+      // openOrBuild triggers a locked atomic temp-file rebuild.
       const staleSchema = hasSchema && !this.hasCurrentSchema();
-      if (staleSchema) {
+      if (staleSchema && !options.readOnly) {
         this.db.exec('DROP TABLE IF EXISTS items_fts; DROP TABLE IF EXISTS items; DROP TABLE IF EXISTS meta;');
       }
       this.fresh = !hasSchema || staleSchema;
@@ -76,7 +77,7 @@ export class FtsIndex {
       this.fresh = true;
     }
 
-    if (this.fresh) {
+    if (this.fresh && !options.readOnly) {
       // Cache metadata table (active-set fingerprint so deletes/archives invalidate
       // even when no remaining file's mtime moved forward).
       this.db.exec(`
@@ -153,7 +154,7 @@ export class FtsIndex {
       if (!existsSync(cachePath) || !isCacheFresh(cachePath, sources)) return null;
       let cached: FtsIndex | undefined;
       try {
-        cached = new FtsIndex(cachePath);
+        cached = new FtsIndex(cachePath, { readOnly: true });
         if (!cached.fresh && cached.readFingerprint() === fingerprint) return cached;
         cached.close();
         return null;
@@ -192,7 +193,7 @@ export class FtsIndex {
 
     try {
       withFileLock(storeRoot, 'fts-rebuild', rebuild, { waitMs: 10_000 });
-      return new FtsIndex(cachePath);
+      return new FtsIndex(cachePath, { readOnly: true });
     } catch (err) {
       // Only fall back to an in-memory index when the store directory itself
       // is read-only (e.g. a read-only team store layer); surface real cache

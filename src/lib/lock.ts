@@ -86,3 +86,18 @@ export function withFileLock<T>(storeRoot: string, key: string, fn: () => T, opt
     rmSync(path, { force: true });
   }
 }
+
+/**
+ * Acquire several lock keys in sorted canonical order (deduped) so multi-record
+ * writers (`relate` cross-record exclusion, `supersede` collapsing N ids)
+ * serialize cleanly with single-record writers (`verify`, `anchor`, `probe`,
+ * `reconcile`) without deadlocking.
+ */
+export function withFileLocks<T>(storeRoot: string, keys: readonly string[], fn: () => T, options: FileLockOptions = {}): T {
+  const ordered = [...new Set(keys)].sort();
+  const run = (index: number): T => {
+    if (index >= ordered.length) return fn();
+    return withFileLock(storeRoot, ordered[index], () => run(index + 1), options);
+  };
+  return run(0);
+}

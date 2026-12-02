@@ -2,6 +2,7 @@ import { createInterface } from 'node:readline/promises';
 import { readFile } from 'node:fs/promises';
 import { CompositeStore } from '../lib/composite-store.js';
 import { withFileLock } from '../lib/lock.js';
+import { isItemStale } from '../lib/store.js';
 import { CLAIM_WRITE_LOCK } from '../lib/tombstone.js';
 
 export interface SweepOptions {
@@ -45,19 +46,25 @@ function parseAnswers(raw: string): { answers: Map<string, string>; warnings: st
  * Deliberately CLI-only: removal is an operator act, not an agent surface.
  */
 export async function runSweep(options: SweepOptions): Promise<string> {
-  const store = options.dryRun
-    ? CompositeStore.forCwd(options.cwd).primary
-    : CompositeStore.resolveWritableWithDefaults(options.cwd).layer.store;
+  // Resolve the exact same writable store for both --dry-run and real sweep so
+  // preview and execution never disagree on which layer's records are targeted.
+  const store = CompositeStore.resolveWritableWithDefaults(options.cwd).layer.store;
   const candidates = store.loadActive().filter((item) => item.stale === true);
 
-  // Archive raw records (via findById inside CLAIM_WRITE_LOCK) so sweep never
-  // bakes loadActive()'s computed `stale: true` into archive/ or races remember.
-  const retireItem = (id: string): boolean => withFileLock(store.root, CLAIM_WRITE_LOCK, () => {
-    const raw = store.findById(id);
-    if (!raw || raw.state !== 'active') return false;
-    store.moveToArchive(raw, 'retired');
-    return true;
-  }, { waitMs: 10_000 });
+  // Archive raw records (via findById inside CLAIM_WRITE_LOCK -> record-<id>)
+  // and re-check staleness inside the lock so sweep neither bakes computed
+  // `stale: true` into archive/ nor retires a record verified while awaiting input.
+  const retireItem = (id: string): boolean => withFileLock(
+    store.root,
+    CLAIM_WRITE_LOCK,
+    () => withFileLock(store.root, `record-${id}`, () => {
+      const raw = store.findById(id);
+      if (!raw || raw.state !== 'active' || !isItemStale(raw)) return false;
+      store.moveToArchive(raw, 'retired');
+      return true;
+    }, { waitMs: 10_000 }),
+    { waitMs: 10_000 },
+  );
 
   if (candidates.length === 0) {
     return 'No stale items to sweep.';

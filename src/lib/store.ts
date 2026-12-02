@@ -15,17 +15,19 @@ import { parseFrontMatter } from './safe-matter.js';
  * (search, sweep, status) see the current state without a separate decay run.
  * Files are never mutated here — physical retirement is still `memspec sweep`.
  */
-function withLazyStale(item: MemoryItem): MemoryItem {
-  if (item.stale) return item;
-  // Only active claims age: a superseded/archived record is already resolved,
-  // flagging it stale would just re-surface settled history.
-  if (item.state !== 'active') return item;
-  if (item.check_by === 'never' || !item.check_by) return item;
-  if (item.kind === 'observation') return item;
+/** True when an active claim is past its `check_by` deadline (same rule `withLazyStale` uses). */
+export function isItemStale(item: MemoryItem, nowMs = Date.now()): boolean {
+  if (item.stale) return true;
+  if (item.state !== 'active') return false;
+  if (item.check_by === 'never' || !item.check_by) return false;
+  if (item.kind === 'observation') return false;
   const expiry = Date.parse(item.check_by);
-  if (Number.isNaN(expiry)) return item;
-  if (Date.now() <= expiry) return item;
-  return { ...item, stale: true };
+  if (Number.isNaN(expiry)) return false;
+  return nowMs > expiry;
+}
+
+function withLazyStale(item: MemoryItem): MemoryItem {
+  return isItemStale(item) ? (item.stale ? item : { ...item, stale: true }) : item;
 }
 
 /**

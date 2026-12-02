@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSy
 import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { loadConfig } from '../lib/config.js';
+import { withFileLock } from '../lib/lock.js';
 import { claimsOf, matchesClaim, resolveLayerPath } from '../lib/registry.js';
 import { redactSecretPatterns } from '../lib/secrets.js';
 import { MemspecStore } from '../lib/store.js';
@@ -240,6 +241,13 @@ export function runDistill(options: DistillOptions): string {
 
 export function runReduce(options: ReduceOptions): string {
   const { root, localDir, stateFile } = localPaths(options.cwd);
+  if (options.dryRun) {
+    return runReduceLocked(root, localDir, stateFile, options);
+  }
+  return withFileLock(root, 'reduce', () => runReduceLocked(root, localDir, stateFile, options), { waitMs: 10_000 });
+}
+
+function runReduceLocked(root: string, localDir: string, stateFile: string, options: ReduceOptions): string {
   const state = loadState(stateFile);
 
   if (!options.force && state.reduced) {
@@ -275,24 +283,23 @@ export function runReduce(options: ReduceOptions): string {
   const host = hostname().split('.')[0];
 
   // Scope-claim routing: each digest goes to the store that claims its cwd
-  // (highest-priority claim wins); a session nobody claims stays local rather
-  // than crossing a sync boundary by default. When neither this store nor any
-  // configured layer declares claims, legacy behaviour holds: everything
-  // reduces into this store.
-  const registry: Array<{ root: string; priority: number; claims: string[] }> = [];
+  // (highest-priority claim wins). Read-only layers STAY in the registry so
+  // their claims are honoured (digests matching a read-only claim stay local
+  // instead of falling through to the personal/root store or mutating the
+  // read-only layer). Explicit layer paths use `{ walk: false }` (C1).
+  const registry: Array<{ root: string; priority: number; claims: string[]; writable: boolean }> = [];
+  let rootDeclaredReadOnly = false;
   for (const layer of loadConfig(root).stores ?? []) {
-    // Read-only layers must never receive reduced experience digests, and
-    // explicit layer paths must never walk upward to an unrelated store (C1).
-    if (!layer.writable) continue;
     const layerStore = new MemspecStore(resolveLayerPath(layer.path, join(root, '..')), { walk: false });
-    if (!layerStore.exists) continue;
     const layerRoot = layerStore.root;
+    if (layerRoot === root && !layer.writable) rootDeclaredReadOnly = true;
+    if (!layerStore.exists) continue;
     if (!registry.some((r) => r.root === layerRoot)) {
-      registry.push({ root: layerRoot, priority: layer.priority, claims: claimsOf(layerRoot) });
+      registry.push({ root: layerRoot, priority: layer.priority, claims: claimsOf(layerRoot), writable: layer.writable });
     }
   }
   if (!registry.some((r) => r.root === root)) {
-    registry.push({ root, priority: -1, claims: claimsOf(root) });
+    registry.push({ root, priority: -1, claims: claimsOf(root), writable: !rootDeclaredReadOnly });
   }
   registry.sort((a, b) => b.priority - a.priority);
   const claimsConfigured = registry.some((r) => r.claims.length > 0);
@@ -302,8 +309,9 @@ export function runReduce(options: ReduceOptions): string {
   for (const d of fresh) {
     const target = claimsConfigured
       ? registry.find((r) => r.claims.length > 0 && matchesClaim(r.claims, d.cwd))
-      : { root };
-    if (!target) {
+      : (!rootDeclaredReadOnly ? { root, writable: true } : undefined);
+    // Hold local if nobody claims this cwd OR the claiming layer is read-only.
+    if (!target || !target.writable) {
       unclaimed.push(d);
       continue;
     }
@@ -335,16 +343,31 @@ export function runReduce(options: ReduceOptions): string {
     }
     const outDir = join(storeRoot, 'digests');
     let outFile = join(outDir, `${period}-${host}.md`);
-    if (existsSync(outFile)) {
-      // Never overwrite an earlier reduce run from the same day (--force twice
-      // would otherwise destroy the first batch while keeping it marked covered).
-      let suffix = 2;
-      while (existsSync(join(outDir, `${period}-${host}-${suffix}.md`))) suffix++;
-      outFile = join(outDir, `${period}-${host}-${suffix}.md`);
-    }
-    if (!options.dryRun) {
+    if (options.dryRun) {
+      if (existsSync(outFile)) {
+        let suffix = 2;
+        while (existsSync(join(outDir, `${period}-${host}-${suffix}.md`))) suffix++;
+        outFile = join(outDir, `${period}-${host}-${suffix}.md`);
+      }
+    } else {
       mkdirSync(outDir, { recursive: true });
-      writeFileSync(outFile, parts.join('\n'));
+      const payload = parts.join('\n');
+      let suffix = 1;
+      for (;;) {
+        outFile = suffix === 1
+          ? join(outDir, `${period}-${host}.md`)
+          : join(outDir, `${period}-${host}-${suffix}.md`);
+        try {
+          writeFileSync(outFile, payload, { flag: 'wx' });
+          break;
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+            suffix++;
+            continue;
+          }
+          throw err;
+        }
+      }
     }
     outputs.push(`${digests.length} -> ${outFile}`);
   }

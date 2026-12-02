@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
 import { execSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { canonicalize } from './anchors.js';
+import { LOCK_STALE_MS } from './lock.js';
 import type { MemoryItem, ProbeWitness } from './types.js';
 
 export interface ProbeRunResult {
@@ -118,23 +119,67 @@ export function isProbeTrusted(storeRoot: string, cmd: string): boolean {
   return readTrustfile(trustPath).includes(hashProbeCommand(cmd, storeRoot));
 }
 
+const TRUST_SLEEP = new Int32Array(new SharedArrayBuffer(4));
+
+function withTrustfileLock<T>(trustPath: string, fn: () => T): T {
+  const lockPath = `${trustPath}.lock`;
+  const deadline = Date.now() + 10_000;
+  const acquire = (): number | null => {
+    try {
+      return openSync(lockPath, 'wx', 0o600);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST') return null;
+      throw err;
+    }
+  };
+  let fd = acquire();
+  while (fd === null) {
+    let age = Number.POSITIVE_INFINITY;
+    try { age = Date.now() - statSync(lockPath).mtimeMs; } catch { /* released */ }
+    if (age >= LOCK_STALE_MS) {
+      rmSync(lockPath, { force: true });
+    } else if (Date.now() >= deadline) {
+      throw new Error(`another memspec process holds ${lockPath}; retry in a moment`);
+    } else {
+      Atomics.wait(TRUST_SLEEP, 0, 0, Math.min(25, Math.max(1, deadline - Date.now())));
+    }
+    fd = acquire();
+    if (fd === null && age >= LOCK_STALE_MS && Date.now() >= deadline) {
+      throw new Error(`another memspec process holds ${lockPath}; retry in a moment`);
+    }
+  }
+  try {
+    writeSync(fd, `${process.pid}\n`);
+  } finally {
+    closeSync(fd);
+  }
+  try {
+    return fn();
+  } finally {
+    rmSync(lockPath, { force: true });
+  }
+}
+
 /**
  * Record this machine's consent to run `cmd` for `storeRoot` in the
- * machine-local trustfile outside the store. Written atomically via temp file
- * + rename so concurrent probe runs cannot corrupt the trustfile.
+ * machine-local trustfile outside the store. Serialized with a sibling lock
+ * file and written atomically via temp file + rename so concurrent probe
+ * approvals never overwrite each other.
  */
 export function trustProbeCommand(storeRoot: string, cmd: string): void {
   const trustPath = probeTrustfilePath();
   const dir = dirname(trustPath);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const trusted = new Set(readTrustfile(trustPath));
-  trusted.add(hashProbeCommand(cmd, storeRoot));
-  const tmpPath = `${trustPath}.tmp.${process.pid}.${Date.now()}`;
-  try {
-    writeFileSync(tmpPath, JSON.stringify({ trusted: [...trusted] }, null, 2) + '\n', { mode: 0o600 });
-    renameSync(tmpPath, trustPath);
-  } catch (err) {
-    try { rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
-    throw err;
-  }
+  withTrustfileLock(trustPath, () => {
+    const trusted = new Set(readTrustfile(trustPath));
+    trusted.add(hashProbeCommand(cmd, storeRoot));
+    const tmpPath = `${trustPath}.tmp.${process.pid}.${Date.now()}`;
+    try {
+      writeFileSync(tmpPath, JSON.stringify({ trusted: [...trusted] }, null, 2) + '\n', { mode: 0o600 });
+      renameSync(tmpPath, trustPath);
+    } catch (err) {
+      try { rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
+      throw err;
+    }
+  });
 }

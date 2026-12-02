@@ -272,7 +272,8 @@ test('#10 store-local anchor (--anchor-root <storeRoot>) verifies cleanly withou
 });
 
 test('#11 consolidate hook walks upward to find .memspec/ from subdirectories', async () => {
-  const dir = await makeTempProject();
+  const home = await makeTempProject();
+  const dir = join(home, 'repo');
   const sub = join(dir, 'packages', 'sub');
   mkdirSync(sub, { recursive: true });
   new MemspecStore(dir).init();
@@ -283,6 +284,7 @@ test('#11 consolidate hook walks upward to find .memspec/ from subdirectories', 
       session_id: '../traversal-check-' + Date.now(),
       tool_input: { command: 'git commit -m "feat: x"' },
     }),
+    env: { ...process.env, HOME: home },
     encoding: 'utf8',
   });
   assert.match(out, /Memspec Consolidation/);
@@ -307,8 +309,118 @@ test('#12 probe drifted hint shell-quotes unsafe command strings', async () => {
   }
 });
 
-test('#13 shared secret patterns catch github_pat_ in evidence and npm_/glpat- in distill', () => {
+test('#13 shared secret patterns catch github_pat_ in evidence and npm_/glpat-/xoxs- in distill', () => {
   assert.equal(findSecretMarker(Buffer.from('token=github_pat_11ABCDEF1234567890abcdef')), 'GitHub fine-grained token');
   assert.equal(redactSecrets('npm_1234567890abcdefghijklmnopqrstuvwxyz'), '[REDACTED]');
   assert.equal(redactSecrets('glpat-1234567890abcdefghij'), '[REDACTED]');
+  assert.equal(redactSecrets('xoxs-1234567890-abcdefghijklmnop'), '[REDACTED]');
+});
+
+test('Codex regression: reduce holds digests local when ONLY a read-only layer declares claims', async () => {
+  const base = await makeTempProject();
+  const personal = join(base, 'personal');
+  const team = join(base, 'team');
+  mkdirSync(personal, { recursive: true });
+  mkdirSync(team, { recursive: true });
+
+  const pStore = new MemspecStore(personal);
+  pStore.init();
+  const tStore = new MemspecStore(team);
+  tStore.init();
+
+  writeFileSync(tStore.configPath, 'claims:\n  - ~/git/team-only-repo\n');
+  writeFileSync(
+    pStore.configPath,
+    [
+      'stores:',
+      '  - name: team',
+      `    path: ${team}/.memspec`,
+      '    priority: 10',
+      '    writable: false',
+      '  - name: personal',
+      `    path: ${personal}/.memspec`,
+      '    priority: 0',
+      '    writable: true',
+      '',
+    ].join('\n'),
+  );
+
+  const digDir = join(pStore.root, 'local', 'digests', 'claude-code');
+  mkdirSync(digDir, { recursive: true });
+  writeFileSync(
+    join(digDir, 's1.md'),
+    '---\nsession: s1\nsource: claude-code\ncwd: ~/git/team-only-repo\nended: 2026-12-01T01:00:00Z\n---\n\nConfidential team work.\n',
+  );
+
+  runReduce({ cwd: personal, force: true });
+  assert.equal(existsSync(join(tStore.root, 'digests')), false, 'read-only team store must not be written');
+  assert.equal(existsSync(join(pStore.root, 'digests')), false, 'team-claimed digest must stay local, not leak to personal');
+});
+
+test('Codex regression: cross-layer MCP supersede refuses when local duplicate is operator-sourced', async () => {
+  const base = await makeTempProject();
+  const personal = join(base, 'personal');
+  const team = join(base, 'team');
+  mkdirSync(personal, { recursive: true });
+  mkdirSync(team, { recursive: true });
+
+  const tStore = new MemspecStore(team);
+  tStore.init();
+  const pStore = new MemspecStore(personal);
+  pStore.init();
+  writeFileSync(
+    pStore.configPath,
+    [
+      'stores:',
+      '  - name: team',
+      `    path: ${team}/.memspec`,
+      '    priority: 10',
+      '    writable: false',
+      '  - name: personal',
+      `    path: ${personal}/.memspec`,
+      '    priority: 0',
+      '    writable: true',
+      '',
+    ].join('\n'),
+  );
+
+  const teamRec = runRemember('fact', 'Shared ID test record', { cwd: team, body: 'Team agent body.', source: 'agent' });
+  // Plant an operator-sourced local record with the same ID.
+  const opDir = join(pStore.root, 'memory', 'operator', 'facts');
+  mkdirSync(opDir, { recursive: true });
+  const teamRaw = readFileSync(join(tStore.root, 'memory', 'facts', `${teamRec.id}.md`), 'utf8');
+  const opRaw = teamRaw.replace(/^source: agent$/m, 'source: siim').replace(/^source_kind: agent$/m, 'source_kind: operator');
+  const opFile = join(opDir, `${teamRec.id}.md`);
+  writeFileSync(opFile, opRaw);
+
+  assert.throws(
+    () => runSupersede(teamRec.id, {
+      cwd: personal,
+      reason: 'try overwriting via MCP',
+      body: 'New agent replacement.',
+      source: 'agent',
+      channel: 'mcp',
+    }),
+    /operator-sourced/,
+  );
+  assert.equal(existsSync(opFile), true, 'operator local record must stay untouched after MCP refusal');
+});
+
+test('Codex regression: sweep skips a record that was verified while awaiting input', async () => {
+  const dir = await makeTempProject();
+  const store = new MemspecStore(dir);
+  store.init();
+  const rec = runRemember('fact', 'Freshly verified record', {
+    cwd: dir,
+    body: 'Was stale, then verified.',
+    source: 'agent',
+    checkBy: '2020-01-01T00:00:00.000Z',
+  });
+  // Verify it before sweep retires it.
+  runVerify(rec.id, { cwd: dir, evidence: 'checked live', source: 'agent' });
+  const answersPath = join(dir, 'answers.txt');
+  writeFileSync(answersPath, `${rec.id} y\n`);
+  const out = await runSweep({ cwd: dir, answers: answersPath });
+  assert.match(out, /No stale items to sweep/);
+  assert.equal(store.findById(rec.id)?.state, 'active');
 });

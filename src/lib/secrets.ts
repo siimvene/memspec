@@ -13,7 +13,7 @@ export const SHARED_SECRET_PATTERNS: ReadonlyArray<{ pattern: RegExp; label: str
   { pattern: /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, label: 'GitHub fine-grained token' },
   { pattern: /\bsk-ant-[A-Za-z0-9_-]{20,}/g, label: 'Anthropic API key' },
   { pattern: /\bsk-[A-Za-z0-9]{32,}\b/g, label: 'OpenAI-style API key' },
-  { pattern: /\bxox[abpr]-[A-Za-z0-9-]{10,}\b/g, label: 'Slack token' },
+  { pattern: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, label: 'Slack token' },
   { pattern: /\bnpm_[A-Za-z0-9]{36}\b/g, label: 'npm token' },
   { pattern: /\bglpat-[A-Za-z0-9_-]{20,}\b/g, label: 'GitLab token' },
 ];
