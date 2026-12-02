@@ -78,6 +78,38 @@ test('resolveCliScript (win32): falls back to stamped installedCliPath when PATH
   assert.equal(resolved, stamped);
 });
 
+test('resolveCliScript (win32): prefers stamped installedCliPath over older global execPath/%APPDATA% installs', () => {
+  const stamped = 'C:\\Users\\alice\\.volta\\tools\\image\\packages\\memspec\\node_modules\\memspec\\dist\\cli.js';
+  const oldExec = 'C:\\Program Files\\nodejs\\node_modules\\memspec\\dist\\cli.js';
+  const oldAppData = 'C:\\Users\\alice\\AppData\\Roaming\\npm\\node_modules\\memspec\\dist\\cli.js';
+  const files = new Set([stamped, oldExec, oldAppData]);
+  const resolved = hookMod.resolveCliScript({
+    platform: 'win32',
+    env: { Path: '', APPDATA: 'C:\\Users\\alice\\AppData\\Roaming' },
+    execPath: 'C:\\Program Files\\nodejs\\node.exe',
+    hookDir: 'C:\\Users\\alice\\.claude\\hooks',
+    installedCliPath: stamped,
+    isFile: (p: string) => files.has(p),
+  });
+  assert.equal(resolved, stamped);
+});
+
+test('resolveCliScript (win32): parses pnpm memspec.cmd shim target when stamped path was pruned on upgrade', () => {
+  const shim = 'C:\\Users\\alice\\AppData\\Local\\pnpm\\memspec.cmd';
+  const target = 'C:\\Users\\alice\\AppData\\Local\\pnpm\\global\\5\\node_modules\\memspec\\dist\\cli.js';
+  const files = new Set([shim, target]);
+  const resolved = hookMod.resolveCliScript({
+    platform: 'win32',
+    env: { Path: 'C:\\Users\\alice\\AppData\\Local\\pnpm' },
+    execPath: 'C:\\Program Files\\nodejs\\node.exe',
+    hookDir: 'C:\\Users\\alice\\.claude\\hooks',
+    installedCliPath: 'C:\\Users\\alice\\AppData\\Local\\pnpm\\global\\5\\.pnpm\\memspec@0.14.0\\node_modules\\memspec\\dist\\cli.js',
+    isFile: (p: string) => files.has(p),
+    readFile: (p: string) => (p === shim ? '@echo off\r\n"%dp0%\\global\\5\\node_modules\\memspec\\dist\\cli.js" %*\r\n' : null),
+  });
+  assert.equal(resolved, target);
+});
+
 test('resolveCliScript (win32): resolves known local paths without probing disconnected PATH drives', () => {
   const probed: string[] = [];
   const stamped = 'C:\\Users\\alice\\.volta\\tools\\image\\packages\\memspec\\node_modules\\memspec\\dist\\cli.js';
@@ -250,6 +282,8 @@ test('installClaudeCodeHooks stamps dist/cli.js and installed hook works with em
       encoding: 'utf8',
       env: {
         HOME: home,
+        USERPROFILE: home,
+        ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
         PATH: '',
         MEMSPEC_ROOT: join(projectDir, '.memspec'),
       },

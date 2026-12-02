@@ -269,6 +269,26 @@ function isLocalAbsolutePath(target, isWin, pathMod) {
   return pathMod.isAbsolute(target) && !target.startsWith('//');
 }
 
+function defaultReadFile(filePath) {
+  try {
+    return fs.readFileSync(filePath, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+function cliFromCmdShim(shimPath, shimDir, pathMod, readFile) {
+  try {
+    const content = readFile(shimPath);
+    if (!content) return null;
+    const match = content.match(/%[~]?dp0%[\\/]+([^"'\r\n]+?[\\/]memspec[\\/]dist[\\/]cli\.js)/i);
+    if (!match) return null;
+    return pathMod.resolve(shimDir, match[1]);
+  } catch {
+    return null;
+  }
+}
+
 // Resolve memspec's dist/cli.js so we can invoke it via `process.execPath`
 // without `shell: true` (fixes Windows `.cmd` shim ENOENT and stripped PATHs).
 function resolveCliScript(opts = {}) {
@@ -280,13 +300,25 @@ function resolveCliScript(opts = {}) {
   const isWin = platform === 'win32';
   const pathMod = opts.pathMod ?? (platform === process.platform ? path : (isWin ? path.win32 : path.posix));
   const isFile = opts.isFile ?? defaultIsFile;
+  const readFile = opts.readFile ?? defaultReadFile;
 
   const candidates = [];
 
-  // Probe known local locations first so a disconnected mapped drive on PATH
-  // (e.g. Z:\bin) is never stat'd on the hot path.
+  // Probe the hook's own package identity first so an older global copy never
+  // shadows an explicit `memspec init` install or a direct package/checkout run,
+  // and so disconnected mapped drives on PATH are never stat'd on the hot path.
   //
-  // 1. Sibling node_modules beside the running node executable (nvm-windows,
+  // 1. Stamped package dist/cli.js path written by `memspec init`.
+  if (isLocalAbsolutePath(installedCliPath, isWin, pathMod)) {
+    candidates.push(installedCliPath);
+  }
+
+  // 2. Hook run directly out of the installed package or git checkout.
+  if (hookDir && isLocalAbsolutePath(hookDir, isWin, pathMod)) {
+    candidates.push(pathMod.resolve(hookDir, '..', 'dist', 'cli.js'));
+  }
+
+  // 3. Sibling node_modules beside the running node executable (nvm-windows,
   //    standard Windows Node prefix, Scoop, fnm) and POSIX lib/node_modules.
   if (isLocalAbsolutePath(execPath, isWin, pathMod)) {
     const execDir = pathMod.dirname(execPath);
@@ -294,20 +326,10 @@ function resolveCliScript(opts = {}) {
     candidates.push(pathMod.join(execDir, '..', 'lib', 'node_modules', 'memspec', 'dist', 'cli.js'));
   }
 
-  // 2. Default Windows npm global prefix (%APPDATA%\npm).
+  // 4. Default Windows npm global prefix (%APPDATA%\npm).
   const appData = isWin ? getEnvValue(env, 'APPDATA', true) : undefined;
   if (isLocalAbsolutePath(appData, true, pathMod)) {
     candidates.push(pathMod.join(appData, 'npm', 'node_modules', 'memspec', 'dist', 'cli.js'));
-  }
-
-  // 3. Stamped package dist/cli.js path written by `memspec init`.
-  if (isLocalAbsolutePath(installedCliPath, isWin, pathMod)) {
-    candidates.push(installedCliPath);
-  }
-
-  // 4. Hook run directly out of the installed package or git checkout.
-  if (hookDir && isLocalAbsolutePath(hookDir, isWin, pathMod)) {
-    candidates.push(pathMod.resolve(hookDir, '..', 'dist', 'cli.js'));
   }
 
   const seen = new Set();
@@ -319,18 +341,28 @@ function resolveCliScript(opts = {}) {
   }
 
   // 5. Fallback: scan active PATH entries containing a memspec shim/binary
-  //    (covers custom `npm config set prefix` when hook was copied manually).
-  //    Skip relative entries (never trust CWD) and UNC shares (never block).
+  //    (covers pnpm global upgrades, custom `npm config set prefix`, and
+  //    manually copied hooks). Skip relative entries and UNC shares.
   const rawPath = getEnvValue(env, 'PATH', isWin) || '';
   for (const segment of rawPath.split(pathMod.delimiter)) {
     const dir = segment.trim().replace(/^"(.*)"$/, '$1');
     if (!isLocalAbsolutePath(dir, isWin, pathMod)) continue;
-    const hasShim = (isWin && isFile(pathMod.join(dir, 'memspec.cmd'))) || isFile(pathMod.join(dir, 'memspec'));
+    const cmdShim = pathMod.join(dir, 'memspec.cmd');
+    const hasCmdShim = isWin && isFile(cmdShim);
+    const hasShim = hasCmdShim || isFile(pathMod.join(dir, 'memspec'));
     if (!hasShim) continue;
-    for (const candidate of [
+    const pathCandidates = [];
+    if (hasCmdShim) {
+      const parsed = cliFromCmdShim(cmdShim, dir, pathMod, readFile);
+      if (parsed && isLocalAbsolutePath(parsed, isWin, pathMod)) {
+        pathCandidates.push(parsed);
+      }
+    }
+    pathCandidates.push(
       pathMod.join(dir, 'node_modules', 'memspec', 'dist', 'cli.js'),
       pathMod.join(dir, '..', 'lib', 'node_modules', 'memspec', 'dist', 'cli.js'),
-    ]) {
+    );
+    for (const candidate of pathCandidates) {
       const normalized = pathMod.normalize(candidate);
       if (seen.has(normalized)) continue;
       seen.add(normalized);
