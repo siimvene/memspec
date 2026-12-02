@@ -21,7 +21,7 @@ function isTrustedDir(dir) {
     const st = fs.lstatSync(dir);
     if (!st.isDirectory() || st.isSymbolicLink()) return false;
     if (typeof process.getuid === 'function' && st.uid !== process.getuid()) return false;
-    if ((st.mode & 0o002) !== 0) return false; // world-writable
+    if ((st.mode & 0o022) !== 0) return false; // group- or world-writable
     return true;
   } catch {
     return false;
@@ -102,9 +102,27 @@ process.stdin.on('end', () => {
       candidateConfigs.push(found);
       try {
         const pointerText = fs.readFileSync(found, 'utf8');
-        const pathMatches = [...pointerText.matchAll(/^\s*path:\s*['"]?([^'"#\n]+?)['"]?\s*$/gm)];
-        for (const m of pathMatches) {
-          const rawP = m[1].trim();
+        // Parse layer blocks so priority descending (and writable layers first)
+        // governs config lookup instead of raw YAML file order.
+        const layers = [];
+        let current = null;
+        for (const rawLine of pointerText.split(/\r?\n/)) {
+          if (/^\s*-\s+/.test(rawLine)) {
+            if (current && current.path) layers.push(current);
+            current = { priority: 0, writable: true, path: null };
+          }
+          if (!current) continue;
+          const pm = rawLine.match(/^\s*(?:-\s+)?path:\s*['"]?([^'"#\n]+?)['"]?(?:\s+#.*)?$/);
+          if (pm) current.path = pm[1].trim();
+          const prm = rawLine.match(/^\s*(?:-\s+)?priority:\s*(-?\d+)/);
+          if (prm) current.priority = Number(prm[1]);
+          const wm = rawLine.match(/^\s*(?:-\s+)?writable:\s*(true|false)/);
+          if (wm) current.writable = wm[1] === 'true';
+        }
+        if (current && current.path) layers.push(current);
+        layers.sort((a, b) => Number(b.writable) - Number(a.writable) || b.priority - a.priority);
+        for (const layer of layers) {
+          const rawP = layer.path;
           const resolvedP = rawP.startsWith('~/') ? path.join(os.homedir(), rawP.slice(2)) : path.resolve(path.dirname(found), rawP);
           const cfgP = resolvedP.endsWith('.memspec') ? path.join(resolvedP, 'config.yaml') : path.join(resolvedP, '.memspec', 'config.yaml');
           candidateConfigs.push(cfgP);
@@ -142,8 +160,13 @@ process.stdin.on('end', () => {
         // Already triggered this session
         process.exit(0);
       }
-      // Mark as triggered
-      fs.writeFileSync(stateFile, JSON.stringify({ triggered: new Date().toISOString() }));
+      // Mark as triggered (exclusive-create so we never follow a planted symlink)
+      try {
+        fs.writeFileSync(stateFile, JSON.stringify({ triggered: new Date().toISOString() }), { flag: 'wx', mode: 0o600 });
+      } catch (e) {
+        if (e && e.code === 'EEXIST') process.exit(0);
+        throw e;
+      }
     }
 
     // Inject consolidation prompt

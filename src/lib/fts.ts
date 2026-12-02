@@ -168,6 +168,14 @@ export class FtsIndex {
     if (existing) return existing;
 
     const storeRoot = dirname(cachePath);
+    // Never conjure a phantom `.memspec/` directory on a read path: if the
+    // store directory does not exist on disk yet, serve from an in-memory index.
+    if (!existsSync(storeRoot)) {
+      const mem = new FtsIndex();
+      mem.populate(items);
+      return mem;
+    }
+
     const rebuild = (): void => {
       // Another process may have finished rebuilding while we waited on the lock.
       const raced = tryOpenValid();
@@ -196,10 +204,12 @@ export class FtsIndex {
       return new FtsIndex(cachePath, { readOnly: true });
     } catch (err) {
       // Only fall back to an in-memory index when the store directory itself
-      // is read-only (e.g. a read-only team store layer); surface real cache
-      // corruption / EISDIR errors so callers fail closed.
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (code === 'EROFS' || code === 'EACCES' || code === 'EPERM') {
+      // is read-only (POSIX EROFS/EACCES/EPERM or SQLite CANTOPEN/READONLY on a
+      // non-directory cache path); surface real cache corruption / EISDIR errors
+      // so callers fail closed.
+      const code = (err as { code?: string })?.code;
+      const cacheIsDir = (() => { try { return existsSync(cachePath) && statSync(cachePath).isDirectory(); } catch { return false; } })();
+      if (!cacheIsDir && (code === 'EROFS' || code === 'EACCES' || code === 'EPERM' || code === 'SQLITE_CANTOPEN' || code === 'SQLITE_READONLY')) {
         const mem = new FtsIndex();
         mem.populate(items);
         return mem;
@@ -408,12 +418,14 @@ export function queryTokenPresence(queryWords: string[], texts: string[]): { que
   }
 }
 
-/** Deterministic hash of the active set (count + sorted id/filePath pairs) to detect deletions, archives, and tier-collision winner changes. */
+/** Deterministic hash of the active indexed fields (count, id, filePath, scope, title, tags, body) so deletions, tier-winner changes, and same-tick updates all invalidate `.fts.db`. */
 function activeSetFingerprint(items: MemoryItem[]): string {
   const hash = createHash('sha256');
   hash.update(`${items.length}\n`);
-  const entries = items.map((i) => `${i.id}\0${i.filePath ?? ''}`).sort();
-  for (const entry of entries) hash.update(`${entry}\n`);
+  const sorted = [...items].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  for (const i of sorted) {
+    hash.update(`${i.id}\0${i.filePath ?? ''}\0${i.scope ?? ''}\0${i.title}\0${i.tags.join(',')}\0${i.body}\n`);
+  }
   return hash.digest('hex');
 }
 

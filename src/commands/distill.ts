@@ -74,9 +74,20 @@ function loadState(stateFile: string): IngestState {
   }
 }
 
-function saveState(stateFile: string, state: IngestState): void {
-  mkdirSync(join(stateFile, '..'), { recursive: true });
-  writeFileSync(stateFile, JSON.stringify(state, null, 1));
+function saveStateSection<K extends keyof IngestState>(
+  storeRoot: string,
+  stateFile: string,
+  key: K,
+  value: IngestState[K],
+): void {
+  // Serialize read-merge-write on shared local/state.json so concurrent
+  // normalize / distill / reduce runs never clobber each other's watermarks.
+  withFileLock(storeRoot, 'ingest-state', () => {
+    const current = loadState(stateFile);
+    current[key] = value;
+    mkdirSync(join(stateFile, '..'), { recursive: true });
+    writeFileSync(stateFile, JSON.stringify(current, null, 1));
+  }, { waitMs: 10_000 });
 }
 
 function listTrajectories(localDir: string): Array<{ source: string; sessionId: string; file: string }> {
@@ -168,7 +179,7 @@ function runLlm(prompt: string): { ok: boolean; output: string } {
 }
 
 export function runDistill(options: DistillOptions): string {
-  const { localDir, stateFile } = localPaths(options.cwd);
+  const { root, localDir, stateFile } = localPaths(options.cwd);
   const state = loadState(stateFile);
   state.distilled = state.distilled || {};
 
@@ -234,7 +245,7 @@ export function runDistill(options: DistillOptions): string {
     if (options.verbose) lines.push(`${key}: distilled`);
   }
 
-  if (!options.dryRun) saveState(stateFile, state);
+  if (!options.dryRun) saveStateSection(root, stateFile, 'distilled', state.distilled);
   lines.push(`distilled ${done}, skipped ${skipped}, failed ${failed}, up-to-date ${already}${options.dryRun ? ' (dry-run)' : ''}`);
   return lines.join('\n');
 }
@@ -371,15 +382,20 @@ function runReduceLocked(root: string, localDir: string, stateFile: string, opti
         }
       }
       // Checkpoint covered keys immediately after each store's file lands so a
-      // failure on a later store cannot cause already-written sessions to duplicate on retry.
+      // failure on a later store cannot cause already-written sessions to
+      // duplicate on retry, while preserving the prior `at` timestamp until all
+      // stores complete (so retries are never blocked by the 6-day cooldown).
       for (const d of digests) committedKeys.add(d.key);
       routedAny = true;
-      state.reduced = { at: now.toISOString(), covered: [...committedKeys] };
-      saveState(stateFile, state);
+      state.reduced = { at: state.reduced?.at ?? new Date(0).toISOString(), covered: [...committedKeys] };
+      saveStateSection(root, stateFile, 'reduced', state.reduced);
     }
     outputs.push(`${digests.length} -> ${outFile}`);
   }
-  void routedAny;
+  if (!options.dryRun && routedAny) {
+    state.reduced = { at: now.toISOString(), covered: [...committedKeys] };
+    saveStateSection(root, stateFile, 'reduced', state.reduced);
+  }
   const unclaimedNote = unclaimed.length
     ? `; ${unclaimed.length} unclaimed session(s) held local (no store claims their cwd)`
     : '';

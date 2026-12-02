@@ -7,7 +7,9 @@
 
 export const SHARED_SECRET_PATTERNS: ReadonlyArray<{ pattern: RegExp; label: string }> = [
   { pattern: /-----BEGIN [A-Z ]*PRIVATE KEY( BLOCK)?-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY( BLOCK)?-----/g, label: 'private key' },
-  { pattern: /-----BEGIN [A-Z ]*PRIVATE KEY( BLOCK)?-----/g, label: 'private key' },
+  // Truncated PEM blocks (e.g. clipped tool logs lacking an END marker):
+  // scrub the header AND any trailing PEM base64 / header lines up to a blank line or EOF.
+  { pattern: /-----BEGIN [A-Z ]*PRIVATE KEY( BLOCK)?-----(?:[\r\n]+(?:[A-Za-z0-9+/=]{16,}|[A-Za-z-]+:\s*[^\r\n]+))*/g, label: 'private key' },
   { pattern: /\bAKIA[0-9A-Z]{16}\b/g, label: 'AWS access key id' },
   { pattern: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g, label: 'GitHub token' },
   { pattern: /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, label: 'GitHub fine-grained token' },

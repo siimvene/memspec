@@ -735,27 +735,29 @@ function rememberInStore(
 
   // v0.11 — evidence attachments: every input above has passed, so copying is
   // now the last step before the write (see the validation note above).
-  const evidenceEntries: EvidenceEntry[] = evidenceInputs.map((item) => attachEvidence(store.root, item));
-  if (evidenceEntries.length > 0) itemData.evidence = evidenceEntries;
-
-  const filePath = store.writeItem(itemData);
-
-  // v0.11 — register the fresh record as an answer to a question in one call
-  // (the question was validated before the write). Adding a live candidate to
-  // a RESOLVED question reopens it; say so.
+  // When registering as an answer to a question, acquire `record-<questionId>`
+  // BEFORE writing the new record (still strictly CLAIM_WRITE_LOCK -> record-*)
+  // so lock contention fails cleanly without leaving an orphan memory on disk.
+  let filePath = '';
   let answeredQuestion: string | undefined;
   let reopenedQuestion = false;
-  if (options.answersQuestion && answeredQuestionBefore) {
-    // Acquire record-<questionId> under CLAIM_WRITE_LOCK (same canonical order
-    // as supersede/sweep) so remember --answers-question serializes with
-    // concurrent `memspec question --add/--close/--resolve`.
-    withFileLock(store.root, `record-${options.answersQuestion}`, () => {
-      const beforeLocked = loadQuestion(store, options.answersQuestion!);
-      const updated = addAnswers(store, options.answersQuestion!, [id]);
+  const commitWrite = (): void => {
+    const evidenceEntries: EvidenceEntry[] = evidenceInputs.map((item) => attachEvidence(store.root, item));
+    if (evidenceEntries.length > 0) itemData.evidence = evidenceEntries;
+    filePath = store.writeItem(itemData);
+    if (options.answersQuestion && answeredQuestionBefore) {
+      const beforeLocked = loadQuestion(store, options.answersQuestion);
+      const updated = addAnswers(store, options.answersQuestion, [id]);
       answeredQuestion = options.answersQuestion;
       reopenedQuestion = beforeLocked.state === 'resolved' && updated.state !== 'resolved';
-    }, { waitMs: 10_000 });
+    }
+  };
+  if (options.answersQuestion && answeredQuestionBefore) {
+    withFileLock(store.root, `record-${options.answersQuestion}`, commitWrite, { waitMs: 10_000 });
+  } else {
+    commitWrite();
   }
+  const evidenceEntries: EvidenceEntry[] = itemData.evidence ?? [];
 
   const lines = [`Created ${type} memory ${id} at ${filePath}`];
   const sourceWarning = claimedSource ? sourceDowngradeWarning(claimedSource, source) : undefined;

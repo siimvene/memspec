@@ -444,3 +444,63 @@ test('Codex R2 regression: world/group-writable probe trustfile is rejected (fai
     delete process.env.MEMSPEC_PROBE_TRUST_FILE;
   }
 });
+
+test('Panel regression: truncated PEM private key body is scrubbed from distilled digests', () => {
+  const truncated = 'log:\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAz9x1234567890abcdef\n9876543210fedcbaMIIEpAIBAAKCAQEAz9x\n\nnext line safe';
+  const redacted = redactSecrets(truncated);
+  assert.equal(redacted.includes('MIIEpAIBAAKCAQEAz9x'), false, 'base64 key body must be scrubbed');
+  assert.match(redacted, /\[REDACTED\]/);
+  assert.match(redacted, /next line safe/);
+});
+
+test('Panel regression: searching an uninitialized directory never conjures a phantom .memspec/', async () => {
+  const dir = await makeTempProject();
+  const store = new MemspecStore(dir);
+  assert.equal(existsSync(store.root), false);
+  const hits = store.search('anything', {});
+  assert.deepEqual(hits, []);
+  assert.equal(existsSync(store.root), false, 'read path must never create .memspec/');
+});
+
+test('Panel regression: active local orphan can be retracted even after its read-only twin moved to archive', async () => {
+  const base = await makeTempProject();
+  const personal = join(base, 'personal');
+  const team = join(base, 'team');
+  mkdirSync(personal, { recursive: true });
+  mkdirSync(team, { recursive: true });
+
+  const tStore = new MemspecStore(team);
+  tStore.init();
+  const pStore = new MemspecStore(personal);
+  pStore.init();
+  writeFileSync(
+    pStore.configPath,
+    [
+      'stores:',
+      '  - name: team',
+      `    path: ${team}/.memspec`,
+      '    priority: 10',
+      '    writable: false',
+      '  - name: personal',
+      `    path: ${personal}/.memspec`,
+      '    priority: 0',
+      '    writable: true',
+      '',
+    ].join('\n'),
+  );
+
+  const rec = runRemember('fact', 'Promoted then archived in team', { cwd: team, body: 'Team fact.', source: 'agent' });
+  const teamFile = join(tStore.root, 'memory', 'facts', `${rec.id}.md`);
+  const personalFile = join(pStore.root, 'memory', 'facts', `${rec.id}.md`);
+  mkdirSync(dirname(personalFile), { recursive: true });
+  writeFileSync(personalFile, readFileSync(teamFile, 'utf8'));
+
+  // Team retracts its copy into team/.memspec/archive/.
+  runSupersede(rec.id, { cwd: team, reason: 'retired upstream', source: 'agent' });
+  assert.equal(existsSync(join(tStore.root, 'archive', `${rec.id}.md`)), true);
+
+  // Personal can still retract its orphaned active local copy.
+  runSupersede(rec.id, { cwd: personal, reason: 'clean up local orphan', source: 'agent' });
+  assert.equal(existsSync(personalFile), false);
+  assert.equal(existsSync(join(pStore.root, 'archive', `${rec.id}.md`)), true);
+});

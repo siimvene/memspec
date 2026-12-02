@@ -100,16 +100,19 @@ fi
 # Staleness is computed at read time from check_by (never persisted as `stale: true`
 # in frontmatter), so resolve top stale IDs via `memspec sweep --dry-run`.
 STALE_FILES=""
+STALE_IDS=""
 if command -v memspec >/dev/null 2>&1; then
   STALE_IDS=$(MEMSPEC_ROOT="$ROOT" memspec sweep --dry-run --cwd "$ROOT" 2>/dev/null | sed -n 's/^  \(ms_[0-9A-Za-z]*\) |.*/\1/p' | head -15 || true)
-  for sid in $STALE_IDS; do
-    match=$(find "$ROOT/memory" "$ROOT/observations" -name "${sid}.md" 2>/dev/null | head -1)
-    if [ -n "$match" ]; then
-      STALE_FILES="${STALE_FILES}${STALE_FILES:+
-}${match}"
-    fi
-  done
+elif command -v node >/dev/null 2>&1 && [ -f "$SCRIPT_DIR/../dist/cli.js" ]; then
+  STALE_IDS=$(MEMSPEC_ROOT="$ROOT" node "$SCRIPT_DIR/../dist/cli.js" sweep --dry-run --cwd "$ROOT" 2>/dev/null | sed -n 's/^  \(ms_[0-9A-Za-z]*\) |.*/\1/p' | head -15 || true)
 fi
+for sid in $STALE_IDS; do
+  match=$(find "$ROOT/memory" "$ROOT/observations" -name "${sid}.md" 2>/dev/null | head -1)
+  if [ -n "$match" ]; then
+    STALE_FILES="${STALE_FILES}${STALE_FILES:+
+}${match}"
+  fi
+done
 # Experience digests from transcript ingestion (`memspec reduce`), if any
 DIGEST_FILES=$(find "$ROOT/digests" -name "*.md" -mtime -"$DAYS" 2>/dev/null | head -5 || true)
 

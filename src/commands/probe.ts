@@ -133,6 +133,22 @@ export function runProbe(id: string, options: ProbeOptions): ProbeResult {
     }
     return { id, status: 'ok', message: `PROBE OK ${id} — \`${probe.cmd}\` output unchanged (${probe.hash.substring(0, 12)})` };
   }
+  const latest = store.findById(id);
+  const latestProbe = latest && latest.state === 'active' ? getProbe(latest) : undefined;
+  if (!latest || latest.state !== 'active') {
+    return {
+      id,
+      status: 'error',
+      message: `PROBE ERROR ${id} — record was superseded or retired while \`${probe.cmd}\` was running.`,
+    };
+  }
+  if (!latestProbe || latestProbe.cmd !== probe.cmd || latestProbe.hash !== probe.hash) {
+    return {
+      id,
+      status: 'drifted',
+      message: `PROBE CHANGED ${id} — the record's probe was replaced concurrently while \`${probe.cmd}\` was running; re-run \`memspec probe ${id}\`.`,
+    };
+  }
   if (result.status === 'drifted') {
     return {
       id,

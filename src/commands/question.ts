@@ -142,6 +142,12 @@ export function runQuestion(titleOrId: string, options: QuestionOptions): Questi
   if (flags.length > 1) {
     throw new Error(`question edit takes one operation at a time; got ${flags.join(', ')}`);
   }
+  // Verify the store and question exist BEFORE acquiring the lock so a missing
+  // store/id never creates a phantom `<cwd>/.memspec/local/locks` directory.
+  if (!store.exists) {
+    throw new Error(`No memspec store found at ${store.root}`);
+  }
+  loadQuestion(store, titleOrId);
   return withFileLock(store.root, `record-${titleOrId}`, () => {
     if (options.channel === 'mcp') {
       const existing = loadQuestion(store, titleOrId);

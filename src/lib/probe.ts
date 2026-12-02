@@ -166,11 +166,30 @@ function withTrustfileLock<T>(trustPath: string, fn: () => T): T {
     let age = Number.POSITIVE_INFINITY;
     try { age = Date.now() - statSync(lockPath).mtimeMs; } catch { /* released */ }
     if (age >= LOCK_STALE_MS) {
-      const reclaim = `${lockPath}.reclaim.${process.pid}.${randomBytes(4).toString('hex')}`;
-      try {
-        renameSync(lockPath, reclaim);
-        rmSync(reclaim, { force: true });
-      } catch { /* reclaimed concurrently */ }
+      const guardPath = `${lockPath}.reclaim-guard`;
+      let guardFd: number | null = null;
+      try { guardFd = openSync(guardPath, 'wx', 0o600); } catch { /* another waiter reclaiming */ }
+      if (guardFd !== null) {
+        try {
+          closeSync(guardFd);
+          let curAge = 0;
+          try { curAge = Date.now() - statSync(lockPath).mtimeMs; } catch { curAge = 0; }
+          if (curAge >= LOCK_STALE_MS) {
+            const reclaim = `${lockPath}.reclaim.${process.pid}.${randomBytes(4).toString('hex')}`;
+            try {
+              renameSync(lockPath, reclaim);
+              rmSync(reclaim, { force: true });
+            } catch { /* reclaimed concurrently */ }
+          }
+        } finally {
+          rmSync(guardPath, { force: true });
+        }
+      } else {
+        try {
+          if (Date.now() - statSync(guardPath).mtimeMs >= LOCK_STALE_MS) rmSync(guardPath, { force: true });
+        } catch { /* ignore */ }
+        if (Date.now() < deadline) Atomics.wait(TRUST_SLEEP, 0, 0, Math.min(25, Math.max(1, deadline - Date.now())));
+      }
     } else if (Date.now() >= deadline) {
       throw new Error(`another memspec process holds ${lockPath}; retry in a moment`);
     } else {

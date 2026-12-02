@@ -244,13 +244,28 @@ function crossLayerTarget(composite: CompositeStore, targetId: string, options: 
   if (writable.length !== 1) return null;
   const local = writable[0];
 
+  // Retraction or replacement when the read-only copy is ALREADY archived
+  // (`state !== 'active'`) while an orphaned active duplicate still lives in
+  // the local writable layer: let the caller supersede/retract the local copy
+  // directly (read-only layer untouched).
+  const readOnlyTarget = owner.store.findById(targetId);
+  const localDup = local.store.exists ? local.store.findById(targetId) : null;
+  if (readOnlyTarget && readOnlyTarget.state !== 'active' && localDup && localDup.state === 'active') {
+    const recordLocks = [targetId, ...(options.mergeFrom ?? [])].map((id) => `record-${id}`);
+    return withFileLock(
+      local.store.root,
+      CLAIM_WRITE_LOCK,
+      () => withFileLocks(local.store.root, recordLocks, () => supersedeInStore(local.store, composite, targetId, options), { waitMs: 10_000 }),
+      { waitMs: 10_000 },
+    );
+  }
+
   // Retraction of an orphaned local duplicate whose read-only twin is ALREADY
   // superseded in this view (e.g. a promoted record that left an active copy
   // behind in the writable layer): archive the local duplicate without
   // touching the read-only layer.
   const body = options.body;
   if ((body === undefined || body === null) && !(options.mergeFrom ?? []).some((id) => id !== targetId)) {
-    const localDup = local.store.exists ? local.store.findById(targetId) : null;
     const pending = localDup && localDup.state === 'active'
       ? composite.pendingPromotions({ fresh: true }).get(targetId)
       : undefined;

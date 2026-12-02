@@ -66,14 +66,37 @@ export function withFileLock<T>(storeRoot: string, key: string, fn: () => T, opt
       // Released between our open and stat: retry below.
     }
     if (age >= LOCK_STALE_MS) {
-      // Atomic stale reclaim: rename to a unique path before unlinking so two
-      // waiters observing the same stale lock cannot double-unlink a successor.
-      const reclaimPath = `${path}.reclaim.${process.pid}.${randomBytes(4).toString('hex')}`;
+      // Serialize stale reclaim with a sibling guard lock and re-verify mtime
+      // inside the guard so two waiters observing the same stale lock can
+      // never unlink a successor's fresh lock.
+      const guardPath = `${path}.reclaim-guard`;
+      let guardFd: number | null = null;
       try {
-        renameSync(path, reclaimPath);
-        rmSync(reclaimPath, { force: true });
+        guardFd = openSync(guardPath, 'wx');
       } catch {
-        // Another waiter already reclaimed or the holder released it.
+        // Another waiter is already reclaiming; wait briefly and retry.
+      }
+      if (guardFd !== null) {
+        try {
+          closeSync(guardFd);
+          let curAge = 0;
+          try { curAge = Date.now() - statSync(path).mtimeMs; } catch { curAge = 0; }
+          if (curAge >= LOCK_STALE_MS) {
+            const reclaimPath = `${path}.reclaim.${process.pid}.${randomBytes(4).toString('hex')}`;
+            try {
+              renameSync(path, reclaimPath);
+              rmSync(reclaimPath, { force: true });
+            } catch { /* released concurrently */ }
+          }
+        } finally {
+          rmSync(guardPath, { force: true });
+        }
+      } else {
+        // Clean up a crashed guard if itself stale.
+        try {
+          if (Date.now() - statSync(guardPath).mtimeMs >= LOCK_STALE_MS) rmSync(guardPath, { force: true });
+        } catch { /* ignore */ }
+        if (Date.now() < deadline) sleep(Math.min(25, Math.max(1, deadline - Date.now())));
       }
     } else if (Date.now() >= deadline) {
       throw busy();
