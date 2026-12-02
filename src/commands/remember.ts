@@ -746,9 +746,15 @@ function rememberInStore(
   let answeredQuestion: string | undefined;
   let reopenedQuestion = false;
   if (options.answersQuestion && answeredQuestionBefore) {
-    const updated = addAnswers(store, options.answersQuestion, [id]);
-    answeredQuestion = options.answersQuestion;
-    reopenedQuestion = answeredQuestionBefore.state === 'resolved' && updated.state !== 'resolved';
+    // Acquire record-<questionId> under CLAIM_WRITE_LOCK (same canonical order
+    // as supersede/sweep) so remember --answers-question serializes with
+    // concurrent `memspec question --add/--close/--resolve`.
+    withFileLock(store.root, `record-${options.answersQuestion}`, () => {
+      const beforeLocked = loadQuestion(store, options.answersQuestion!);
+      const updated = addAnswers(store, options.answersQuestion!, [id]);
+      answeredQuestion = options.answersQuestion;
+      reopenedQuestion = beforeLocked.state === 'resolved' && updated.state !== 'resolved';
+    }, { waitMs: 10_000 });
   }
 
   const lines = [`Created ${type} memory ${id} at ${filePath}`];

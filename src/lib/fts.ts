@@ -408,12 +408,12 @@ export function queryTokenPresence(queryWords: string[], texts: string[]): { que
   }
 }
 
-/** Deterministic hash of the active id set (count + sorted ids) to detect deletions/archives. */
+/** Deterministic hash of the active set (count + sorted id/filePath pairs) to detect deletions, archives, and tier-collision winner changes. */
 function activeSetFingerprint(items: MemoryItem[]): string {
   const hash = createHash('sha256');
   hash.update(`${items.length}\n`);
-  const ids = items.map((i) => i.id).sort();
-  for (const id of ids) hash.update(`${id}\n`);
+  const entries = items.map((i) => `${i.id}\0${i.filePath ?? ''}`).sort();
+  for (const entry of entries) hash.update(`${entry}\n`);
   return hash.digest('hex');
 }
 

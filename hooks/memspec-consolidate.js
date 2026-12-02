@@ -93,16 +93,34 @@ process.stdin.on('end', () => {
       process.exit(0);
     }
 
-    // Check config for consolidation settings
+    // Check config for consolidation settings (for a .memspec.yaml pointer,
+    // also resolve its first declared store path's config.yaml if present).
     let trigger = 'commit';
     let frequency = 'once';
-    const configPath = found.endsWith('.memspec.yaml') ? found : path.join(found, 'config.yaml');
-    if (fs.existsSync(configPath)) {
+    const candidateConfigs = [];
+    if (found.endsWith('.memspec.yaml')) {
+      candidateConfigs.push(found);
+      try {
+        const pointerText = fs.readFileSync(found, 'utf8');
+        const pathMatches = [...pointerText.matchAll(/^\s*path:\s*['"]?([^'"#\n]+?)['"]?\s*$/gm)];
+        for (const m of pathMatches) {
+          const rawP = m[1].trim();
+          const resolvedP = rawP.startsWith('~/') ? path.join(os.homedir(), rawP.slice(2)) : path.resolve(path.dirname(found), rawP);
+          const cfgP = resolvedP.endsWith('.memspec') ? path.join(resolvedP, 'config.yaml') : path.join(resolvedP, '.memspec', 'config.yaml');
+          candidateConfigs.push(cfgP);
+        }
+      } catch { /* ignore */ }
+    } else {
+      candidateConfigs.push(path.join(found, 'config.yaml'));
+    }
+    for (const configPath of candidateConfigs) {
+      if (!fs.existsSync(configPath)) continue;
       const configText = fs.readFileSync(configPath, 'utf8');
       const triggerMatch = configText.match(/^\s*trigger:\s*(\w+)/m);
       const freqMatch = configText.match(/^\s*frequency:\s*(\w+)/m);
       if (triggerMatch) trigger = triggerMatch[1];
       if (freqMatch) frequency = freqMatch[1];
+      if (triggerMatch || freqMatch) break;
     }
 
     // Respect config

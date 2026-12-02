@@ -321,6 +321,8 @@ function runReduceLocked(root: string, localDir: string, stateFile: string, opti
   }
 
   const outputs: string[] = [];
+  const committedKeys = new Set(covered);
+  let routedAny = false;
   for (const [storeRoot, digests] of byStore) {
     const byCwd = new Map<string, typeof fresh>();
     for (const d of digests) {
@@ -368,21 +370,16 @@ function runReduceLocked(root: string, localDir: string, stateFile: string, opti
           throw err;
         }
       }
+      // Checkpoint covered keys immediately after each store's file lands so a
+      // failure on a later store cannot cause already-written sessions to duplicate on retry.
+      for (const d of digests) committedKeys.add(d.key);
+      routedAny = true;
+      state.reduced = { at: now.toISOString(), covered: [...committedKeys] };
+      saveState(stateFile, state);
     }
     outputs.push(`${digests.length} -> ${outFile}`);
   }
-
-  if (!options.dryRun) {
-    // Unclaimed digests stay out of `covered` so they route once claims exist.
-    // Only advance the 6-day cooldown timestamp when something was actually
-    // routed — holding everything local must not suppress routing once a claim
-    // or writable layer appears.
-    const routedKeys = [...byStore.values()].flat().map((d) => d.key);
-    if (routedKeys.length > 0) {
-      state.reduced = { at: now.toISOString(), covered: [...covered, ...routedKeys] };
-      saveState(stateFile, state);
-    }
-  }
+  void routedAny;
   const unclaimedNote = unclaimed.length
     ? `; ${unclaimed.length} unclaimed session(s) held local (no store claims their cwd)`
     : '';

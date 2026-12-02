@@ -103,9 +103,13 @@ export function runProbe(id: string, options: ProbeOptions): ProbeResult {
     // is a real mechanical witness; refresh recency only if the record's probe
     // was not replaced concurrently while this command was executing.
     let staleProbe = false;
+    let inactiveRecord = false;
     withFileLock(store.root, `record-${id}`, () => {
       const fresh = store.findById(id);
-      if (!fresh || fresh.state !== 'active') return;
+      if (!fresh || fresh.state !== 'active') {
+        inactiveRecord = true;
+        return;
+      }
       const currentProbe = getProbe(fresh);
       if (!currentProbe || currentProbe.cmd !== probe.cmd || currentProbe.hash !== probe.hash) {
         staleProbe = true;
@@ -113,6 +117,13 @@ export function runProbe(id: string, options: ProbeOptions): ProbeResult {
       }
       store.updateItem({ ...fresh, last_verified: new Date().toISOString(), verified_with: 'probe', stale: undefined });
     }, { waitMs: 10_000 });
+    if (inactiveRecord) {
+      return {
+        id,
+        status: 'error',
+        message: `PROBE ERROR ${id} — record was superseded or retired while \`${probe.cmd}\` was running.`,
+      };
+    }
     if (staleProbe) {
       return {
         id,

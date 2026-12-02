@@ -1,8 +1,8 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { execSync } from 'node:child_process';
 import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join, sep } from 'node:path';
 import { canonicalize } from './anchors.js';
 import { LOCK_STALE_MS } from './lock.js';
 import type { MemoryItem, ProbeWitness } from './types.js';
@@ -90,13 +90,19 @@ export function getProbe(item: MemoryItem): ProbeWitness | undefined {
 // any edit to the command string revokes trust.
 // ---------------------------------------------------------------------------
 
-/** Machine-local trustfile path, outside any git-synced store. */
+/** Machine-local trustfile path, outside any git-synced store (must be absolute). */
 export function probeTrustfilePath(env: NodeJS.ProcessEnv = process.env, home: string = homedir()): string {
   const override = env.MEMSPEC_PROBE_TRUST_FILE?.trim();
-  if (override) return override;
+  if (override && isAbsolute(override)) return override;
   const xdg = env.XDG_STATE_HOME?.trim();
-  const base = xdg ? xdg : join(home, '.local', 'state');
+  const base = xdg && isAbsolute(xdg) ? xdg : join(home, '.local', 'state');
   return join(base, 'memspec', 'probe-trust.json');
+}
+
+function trustPathInsideStore(trustPath: string, storeRoot: string): boolean {
+  const canonStore = canonicalize(storeRoot);
+  const canonTrust = canonicalize(trustPath);
+  return canonTrust === canonStore || canonTrust.startsWith(canonStore + sep);
 }
 
 export function hashProbeCommand(cmd: string, storeRoot?: string): string {
@@ -138,6 +144,7 @@ function readTrustfile(trustPath: string): string[] {
 
 export function isProbeTrusted(storeRoot: string, cmd: string): boolean {
   const trustPath = probeTrustfilePath();
+  if (trustPathInsideStore(trustPath, storeRoot)) return false;
   return readTrustfile(trustPath).includes(hashProbeCommand(cmd, storeRoot));
 }
 
@@ -159,7 +166,11 @@ function withTrustfileLock<T>(trustPath: string, fn: () => T): T {
     let age = Number.POSITIVE_INFINITY;
     try { age = Date.now() - statSync(lockPath).mtimeMs; } catch { /* released */ }
     if (age >= LOCK_STALE_MS) {
-      rmSync(lockPath, { force: true });
+      const reclaim = `${lockPath}.reclaim.${process.pid}.${randomBytes(4).toString('hex')}`;
+      try {
+        renameSync(lockPath, reclaim);
+        rmSync(reclaim, { force: true });
+      } catch { /* reclaimed concurrently */ }
     } else if (Date.now() >= deadline) {
       throw new Error(`another memspec process holds ${lockPath}; retry in a moment`);
     } else {
@@ -170,15 +181,20 @@ function withTrustfileLock<T>(trustPath: string, fn: () => T): T {
       throw new Error(`another memspec process holds ${lockPath}; retry in a moment`);
     }
   }
+  const token = `${process.pid}:${randomBytes(8).toString('hex')}\n`;
   try {
-    writeSync(fd, `${process.pid}\n`);
+    writeSync(fd, token);
   } finally {
     closeSync(fd);
   }
   try {
     return fn();
   } finally {
-    rmSync(lockPath, { force: true });
+    try {
+      if (readFileSync(lockPath, 'utf8') === token) {
+        rmSync(lockPath, { force: true });
+      }
+    } catch { /* already gone */ }
   }
 }
 
@@ -190,6 +206,9 @@ function withTrustfileLock<T>(trustPath: string, fn: () => T): T {
  */
 export function trustProbeCommand(storeRoot: string, cmd: string): void {
   const trustPath = probeTrustfilePath();
+  if (trustPathInsideStore(trustPath, storeRoot)) {
+    throw new Error(`refusing to store probe trustfile inside git-synced store (${trustPath})`);
+  }
   const dir = dirname(trustPath);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   if (!isOwnedPrivateEntry(dir, 'dir')) {

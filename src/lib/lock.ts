@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { closeSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeSync } from 'node:fs';
+import { closeSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 
 /** A lock older than this is a crashed writer's, and is reclaimed. Every locked section takes well under a second. */
@@ -66,7 +66,15 @@ export function withFileLock<T>(storeRoot: string, key: string, fn: () => T, opt
       // Released between our open and stat: retry below.
     }
     if (age >= LOCK_STALE_MS) {
-      rmSync(path, { force: true });
+      // Atomic stale reclaim: rename to a unique path before unlinking so two
+      // waiters observing the same stale lock cannot double-unlink a successor.
+      const reclaimPath = `${path}.reclaim.${process.pid}.${randomBytes(4).toString('hex')}`;
+      try {
+        renameSync(path, reclaimPath);
+        rmSync(reclaimPath, { force: true });
+      } catch {
+        // Another waiter already reclaimed or the holder released it.
+      }
     } else if (Date.now() >= deadline) {
       throw busy();
     } else {
