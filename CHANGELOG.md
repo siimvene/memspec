@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.14.1 — 2026-12-02
+
+Maintenance release with dependency updates and bugfixes.
+
+- **Dependencies:** Updated direct and transitive dependencies to current releases (0 audit/Trivy advisories).
+- **Bugfixes:** Hardened probe trust storage, file locking, FTS cache invalidation, layered store handling (`supersede`, `reduce`, `reconcile`, `sweep`, store-local anchors), secret redaction, dream script inputs, and Claude Code hooks.
+
 ## 0.14.0 — 2026-10-30
 
 **Faster, calibrated search; channel-derived write authority; OKF export/import; `init` wires every agent harness.** Behaviour change: MCP can no longer write or modify operator-tier records, and `override_operator` is gone from the MCP schema (see Security). Upgrade note: an agent relaying "the user says X" now writes an agent-tier record; operator records come from the CLI.
