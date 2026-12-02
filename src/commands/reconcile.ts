@@ -2,9 +2,11 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve, sep } from 'node:path';
 import { blobSha, checkAnchors, getCodeAnchors, projectRootForStore, resolveAnchorRepo } from '../lib/anchors.js';
+import { CompositeStore } from '../lib/composite-store.js';
 import { loadConfig } from '../lib/config.js';
+import { withFileLock } from '../lib/lock.js';
 import { effectiveSourceKind, type WriteChannel } from '../lib/source.js';
-import { MemspecStore } from '../lib/store.js';
+import type { MemspecStore } from '../lib/store.js';
 import type { CodeAnchor, MemoryItem } from '../lib/types.js';
 
 export interface ReconcileOptions {
@@ -119,7 +121,9 @@ function repoRenameMap(repoRoot: string, sinceRef: string | null): Map<string, s
 }
 
 export function runReconcile(options: ReconcileOptions): ReconcileResult {
-  const store = new MemspecStore(options.cwd);
+  const store: MemspecStore = options.repairRenames && options.apply
+    ? CompositeStore.resolveWritableWithDefaults(options.cwd).layer.store
+    : CompositeStore.forCwd(options.cwd).primary;
   if (!store.exists) throw new Error(`No memspec store found at ${store.root}`);
 
   const projectRoot = projectRootForStore(store.root);
@@ -209,13 +213,20 @@ export function runReconcile(options: ReconcileOptions): ReconcileResult {
 
   // Apply re-points: rewrite each item's top-level anchors to the new paths,
   // preserving the recorded sha (content is identical by construction).
+  // Re-read raw via findById inside the per-record lock so we neither race with
+  // concurrent verify/anchor calls nor bake loadActive()'s lazy `stale: true`
+  // onto disk.
   if (options.repairRenames && options.apply) {
     for (const { item, moves } of repointsByItem.values()) {
-      const anchors = (item.anchors ?? []).map((anchor) => {
-        const move = moves.find((m) => m.fromFile === anchor.file && m.fromRepo === anchor.repo);
-        return move ? { ...anchor, file: move.to } : anchor;
-      });
-      store.updateItem({ ...item, anchors });
+      withFileLock(store.root, `record-${item.id}`, () => {
+        const fresh = store.findById(item.id);
+        if (!fresh || fresh.state !== 'active') return;
+        const anchors = (fresh.anchors ?? []).map((anchor) => {
+          const move = moves.find((m) => m.fromFile === anchor.file && m.fromRepo === anchor.repo);
+          return move ? { ...anchor, file: move.to } : anchor;
+        });
+        store.updateItem({ ...fresh, anchors });
+      }, { waitMs: 10_000 });
     }
   }
 

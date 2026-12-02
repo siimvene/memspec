@@ -13,7 +13,20 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 
-const STATE_DIR = path.join(os.tmpdir(), 'memspec-hooks');
+const uid = typeof process.getuid === 'function' ? process.getuid() : 'user';
+const STATE_DIR = path.join(os.tmpdir(), `memspec-hooks-${uid}`);
+
+function findMemspecDir(startDir) {
+  let dir = path.resolve(startDir);
+  for (;;) {
+    const candidate = path.join(dir, '.memspec');
+    if (fs.existsSync(candidate)) return candidate;
+    if (fs.existsSync(path.join(dir, '.memspec.yaml'))) return path.join(dir, '.memspec.yaml');
+    const parent = path.dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+}
 const CONSOLIDATION_PROMPT = `## Memspec Consolidation
 
 You just committed code. Before continuing, review what you learned this session and update project memory:
@@ -43,16 +56,16 @@ process.stdin.on('end', () => {
       process.exit(0);
     }
 
-    // Only trigger if project has .memspec/
-    const memspecDir = path.join(cwd, '.memspec');
-    if (!fs.existsSync(memspecDir)) {
+    // Walk upward for .memspec/ or .memspec.yaml (matches session-start resolution)
+    const found = findMemspecDir(cwd);
+    if (!found) {
       process.exit(0);
     }
 
     // Check config for consolidation settings
     let trigger = 'commit';
     let frequency = 'once';
-    const configPath = path.join(memspecDir, 'config.yaml');
+    const configPath = found.endsWith('.memspec.yaml') ? found : path.join(found, 'config.yaml');
     if (fs.existsSync(configPath)) {
       const configText = fs.readFileSync(configPath, 'utf8');
       const triggerMatch = configText.match(/^\s*trigger:\s*(\w+)/m);
@@ -69,9 +82,10 @@ process.stdin.on('end', () => {
     // Frequency check: "once" means once per session
     if (frequency === 'once' && sessionId) {
       if (!fs.existsSync(STATE_DIR)) {
-        fs.mkdirSync(STATE_DIR, { recursive: true });
+        fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
       }
-      const stateFile = path.join(STATE_DIR, `${sessionId}.json`);
+      const safeSessionId = String(sessionId).replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 128);
+      const stateFile = path.join(STATE_DIR, `${safeSessionId}.json`);
       if (fs.existsSync(stateFile)) {
         // Already triggered this session
         process.exit(0);

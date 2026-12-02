@@ -94,31 +94,37 @@ test('verify never executes the probe and refuses an anchorless verify without e
 
 test('a stored probe from synced content does not run until trusted on this machine', async () => {
   const target = await makeTempProject();
-  await runCli(['init', '--cwd', target]);
+  const trustDir = await makeTempProject();
+  const trustfile = join(trustDir, 'probe-trust.json');
+  const env = { MEMSPEC_PROBE_TRUST_FILE: trustfile };
+
+  await runCli(['init', '--cwd', target], undefined, env);
   const id = await addFact(target, 'Synced probed fact');
-  await runCli(['probe', id, '--cwd', target, '--set', 'sh -c "echo x >> trust-ran.log; echo stable"']);
+  const cmd = 'sh -c "echo x >> trust-ran.log; echo stable"';
+  await runCli(['probe', id, '--cwd', target, '--set', cmd], undefined, env);
   const logPath = join(target, 'trust-ran.log');
   const runsAfterSet = (await readFile(logPath, 'utf8')).trim().split('\n').length;
 
-  // Simulate arrival on a fresh machine: the trustfile does not sync.
-  const trustfile = join(target, '.memspec', '.probe-trust.json');
+  // Trust is stored OUTSIDE the git-synced store in the machine-local trustfile.
   assert.ok(existsSync(trustfile), '--set records trust in the machine-local trustfile');
-  await writeFile(trustfile, '{"trusted":[]}\n');
+  assert.equal(existsSync(join(target, '.memspec', '.probe-trust.json')), false, 'no trustfile inside the synced store');
 
-  const untrusted = await runCli(['probe', id, '--cwd', target]).catch((err) => err);
+  // Simulate arrival on a fresh machine (empty machine-local trustfile) AND
+  // an attacker force-committing a forged `.memspec/.probe-trust.json` inside the store.
+  const freshTrustfile = join(trustDir, 'fresh-machine-trust.json');
+  const freshEnv = { MEMSPEC_PROBE_TRUST_FILE: freshTrustfile };
+  await writeFile(join(target, '.memspec', '.probe-trust.json'), await readFile(trustfile, 'utf8'));
+
+  const untrusted = await runCli(['probe', id, '--cwd', target], undefined, freshEnv).catch((err) => err);
   assert.match(untrusted.stdout ?? '', /PROBE UNTRUSTED/);
   const runsAfterUntrusted = (await readFile(logPath, 'utf8')).trim().split('\n').length;
-  assert.equal(runsAfterUntrusted, runsAfterSet, 'an untrusted stored command must not execute');
+  assert.equal(runsAfterUntrusted, runsAfterSet, 'a forged in-store trustfile must never authorize execution');
 
-  // Explicit --trust is the consent path: approves, then runs.
-  const trusted = await runCli(['probe', id, '--cwd', target, '--trust']);
+  // Explicit --trust is the consent path: approves in the machine-local file, then runs.
+  const trusted = await runCli(['probe', id, '--cwd', target, '--trust'], undefined, freshEnv);
   assert.match(trusted.stdout, /PROBE OK/);
   const runsAfterTrust = (await readFile(logPath, 'utf8')).trim().split('\n').length;
   assert.equal(runsAfterTrust, runsAfterSet + 1);
-
-  // The trustfile must never sync: the store's .gitignore carries it.
-  const gitignore = await readFile(join(target, '.memspec', '.gitignore'), 'utf8');
-  assert.ok(gitignore.split('\n').some((l) => l.trim() === '.probe-trust.json'));
 });
 
 test('read paths (search / status / context) never execute the probe command', async () => {

@@ -2,6 +2,7 @@ import { basename, dirname, resolve } from 'node:path';
 import type { MemspecStore } from '../lib/store.js';
 import { CompositeStore } from '../lib/composite-store.js';
 import { loadConfig } from '../lib/config.js';
+import { withFileLock } from '../lib/lock.js';
 import { assertKnownScope } from '../lib/scope.js';
 import { effectiveSourceKind, operatorOverMcpError, sourceDowngradeWarning, sourceForChannel, type WriteChannel } from '../lib/source.js';
 import {
@@ -141,55 +142,57 @@ export function runQuestion(titleOrId: string, options: QuestionOptions): Questi
   if (flags.length > 1) {
     throw new Error(`question edit takes one operation at a time; got ${flags.join(', ')}`);
   }
-  if (options.channel === 'mcp') {
-    const existing = loadQuestion(store, titleOrId);
-    if (effectiveSourceKind(existing) === 'operator') {
-      throw operatorOverMcpError(existing, 'Editing', `memspec question ${existing.id} --${flags[0]}${flags[0] === 'add' ? ' <ids...>' : ''}`);
+  return withFileLock(store.root, `record-${titleOrId}`, () => {
+    if (options.channel === 'mcp') {
+      const existing = loadQuestion(store, titleOrId);
+      if (effectiveSourceKind(existing) === 'operator') {
+        throw operatorOverMcpError(existing, 'Editing', `memspec question ${existing.id} --${flags[0]}${flags[0] === 'add' ? ' <ids...>' : ''}`);
+      }
     }
-  }
 
-  if (options.add?.length) {
-    const before = loadQuestion(store, titleOrId);
-    const updated = addAnswers(store, titleOrId, options.add);
-    // A new active answer added to a resolved question flips it back to open
-    // (see addAnswers' docstring) — say so, rather than reporting a silent
-    // "added" that leaves the state change to be noticed elsewhere.
-    const reopened = before.state === 'resolved' && updated.state !== 'resolved';
+    if (options.add?.length) {
+      const before = loadQuestion(store, titleOrId);
+      const updated = addAnswers(store, titleOrId, options.add);
+      // A new active answer added to a resolved question flips it back to open
+      // (see addAnswers' docstring) — say so, rather than reporting a silent
+      // "added" that leaves the state change to be noticed elsewhere.
+      const reopened = before.state === 'resolved' && updated.state !== 'resolved';
+      return {
+        id: updated.id,
+        action: 'added',
+        state: updated.state === 'resolved' ? 'resolved' : 'open',
+        closed: updated.closed === true,
+        answers: updated.answers ?? [],
+        message: reopened
+          ? `Added ${options.add.length} answer(s) to ${updated.id} — reopened (now ${updated.answers?.length ?? 0} candidate(s))`
+          : `Added ${options.add.length} answer(s) to ${updated.id} (now ${updated.answers?.length ?? 0} candidate(s))`,
+      };
+    }
+
+    if (options.close || options.open) {
+      const updated = setClosed(store, titleOrId, Boolean(options.close));
+      return {
+        id: updated.id,
+        action: options.close ? 'closed' : 'opened',
+        state: updated.state === 'resolved' ? 'resolved' : 'open',
+        closed: updated.closed === true,
+        answers: updated.answers ?? [],
+        message: `${updated.id} is now ${updated.closed ? 'closed' : 'open'}-world`,
+      };
+    }
+
+    // --resolve
+    const { question, survivor } = resolveQuestion(store, titleOrId);
+    const byId = new Map(store.loadAll().map((i) => [i.id, i]));
+    const status = eliminationStatus(question, byId);
     return {
-      id: updated.id,
-      action: 'added',
-      state: updated.state === 'resolved' ? 'resolved' : 'open',
-      closed: updated.closed === true,
-      answers: updated.answers ?? [],
-      message: reopened
-        ? `Added ${options.add.length} answer(s) to ${updated.id} — reopened (now ${updated.answers?.length ?? 0} candidate(s))`
-        : `Added ${options.add.length} answer(s) to ${updated.id} (now ${updated.answers?.length ?? 0} candidate(s))`,
+      id: question.id,
+      action: 'resolved',
+      state: 'resolved',
+      closed: status.closed,
+      answers: question.answers ?? [],
+      survivor,
+      message: `Resolved ${question.id} — survivor ${survivor}`,
     };
-  }
-
-  if (options.close || options.open) {
-    const updated = setClosed(store, titleOrId, Boolean(options.close));
-    return {
-      id: updated.id,
-      action: options.close ? 'closed' : 'opened',
-      state: updated.state === 'resolved' ? 'resolved' : 'open',
-      closed: updated.closed === true,
-      answers: updated.answers ?? [],
-      message: `${updated.id} is now ${updated.closed ? 'closed' : 'open'}-world`,
-    };
-  }
-
-  // --resolve
-  const { question, survivor } = resolveQuestion(store, titleOrId);
-  const byId = new Map(store.loadAll().map((i) => [i.id, i]));
-  const status = eliminationStatus(question, byId);
-  return {
-    id: question.id,
-    action: 'resolved',
-    state: 'resolved',
-    closed: status.closed,
-    answers: question.answers ?? [],
-    survivor,
-    message: `Resolved ${question.id} — survivor ${survivor}`,
-  };
+  }, { waitMs: 10_000 });
 }

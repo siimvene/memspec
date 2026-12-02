@@ -3,6 +3,7 @@ import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathS
 import { homedir } from 'node:os';
 import { basename, join, relative, resolve, sep } from 'node:path';
 import { canonicalize, findRepoRoot } from './anchors.js';
+import { detectSecretLabel } from './secrets.js';
 import type { EvidenceEntry } from './types.js';
 
 /** Hard cap on a single evidence file. Bigger belongs in git-lfs or a link. */
@@ -110,23 +111,10 @@ export function validateEvidenceSource(storeRoot: string, pathOrUrl: string): Ev
 const SECRET_FILENAME =
   /^(\.env(\..*)?|\.netrc|\.npmrc|\.pypirc|id_(rsa|dsa|ecdsa|ed25519)(\.pub)?|credentials(\..*)?|.*\.(pem|key|p12|pfx|jks|keystore|kdbx|ppk))$/i;
 
-/** Content markers of private keys and well-known access-token formats. Scans the first 5 MB (the size cap). */
-const SECRET_CONTENT: Array<[RegExp, string]> = [
-  [/-----BEGIN [A-Z ]*PRIVATE KEY( BLOCK)?-----/, 'private key'],
-  [/\bAKIA[0-9A-Z]{16}\b/, 'AWS access key id'],
-  [/\bgh[pousr]_[A-Za-z0-9]{36,}\b/, 'GitHub token'],
-  [/\bsk-ant-[A-Za-z0-9_-]{20,}/, 'Anthropic API key'],
-  [/\bsk-[A-Za-z0-9]{32,}\b/, 'OpenAI-style API key'],
-  [/\bxox[abpr]-[A-Za-z0-9-]{10,}/, 'Slack token'],
-  [/\bnpm_[A-Za-z0-9]{36}\b/, 'npm token'],
-  [/\bglpat-[A-Za-z0-9_-]{20,}/, 'GitLab token'],
-];
 
 export function findSecretMarker(content: Buffer): string | undefined {
   // Binary files (images, PDFs) are scanned as latin1 text; the markers are ASCII.
-  const text = content.toString('latin1');
-  for (const [re, label] of SECRET_CONTENT) if (re.test(text)) return label;
-  return undefined;
+  return detectSecretLabel(content.toString('latin1'));
 }
 
 /**

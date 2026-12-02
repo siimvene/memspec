@@ -182,6 +182,17 @@ function repoCandidateBases(projectRoot: string, searchPaths: readonly string[])
  */
 export function resolveRepoRoot(projectRoot: string, repo: string, searchPaths: readonly string[]): string | null {
   if (!isBareRepoName(repo)) return null;
+  // Store-local self-anchors (e.g. anchoring bin/ scripts inside `~/.memspec`
+  // with `--anchor-root ~/.memspec` records `repo: .memspec`): resolve against
+  // `<projectRoot>/.memspec` directly before searching sibling/search paths.
+  if (repo === '.memspec') {
+    const selfStore = resolve(projectRoot, '.memspec');
+    try {
+      if (statSync(selfStore).isDirectory()) return selfStore;
+    } catch {
+      // fall through to standard bases
+    }
+  }
   const candidates = repoCandidateBases(projectRoot, searchPaths).map((base) => resolve(base, repo));
   for (const candidate of candidates) {
     try {

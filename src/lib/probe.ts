@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto';
 import { execSync } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync, appendFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { canonicalize } from './anchors.js';
 import type { MemoryItem, ProbeWitness } from './types.js';
 
 export interface ProbeRunResult {
@@ -79,25 +81,32 @@ export function getProbe(item: MemoryItem): ProbeWitness | undefined {
 //
 // Records travel (git sync, MCP writes), so a stored `probe.cmd` is untrusted
 // content: executing it on the strength of the record alone would let a synced
-// record run arbitrary shell on this machine. The trustfile records which exact
-// command strings THIS machine has approved. It is machine-local by design:
-// never synced (ensured via the store's .gitignore), keyed by sha256 of the
-// exact command string, so any edit to a trusted command revokes its trust.
-// Consent enters in exactly two ways: the user types the command (`--set`),
-// or the user re-runs with `--trust` after seeing the command printed.
+// record run arbitrary shell on this machine. The trustfile MUST live outside
+// the git-synced store: an in-store file (even gitignored) can be force-added
+// (`git add -f`) into a malicious repo and silently authorize arbitrary shell
+// execution on clone. Entries are keyed by sha256(canonicalStoreRoot + "\0" +
+// cmd), so trusting a command in one store never authorizes it in another, and
+// any edit to the command string revokes trust.
 // ---------------------------------------------------------------------------
 
-const TRUSTFILE = '.probe-trust.json';
-
-export function hashProbeCommand(cmd: string): string {
-  return createHash('sha256').update(cmd).digest('hex');
+/** Machine-local trustfile path, outside any git-synced store. */
+export function probeTrustfilePath(env: NodeJS.ProcessEnv = process.env, home: string = homedir()): string {
+  const override = env.MEMSPEC_PROBE_TRUST_FILE?.trim();
+  if (override) return override;
+  const xdg = env.XDG_STATE_HOME?.trim();
+  const base = xdg ? xdg : join(home, '.local', 'state');
+  return join(base, 'memspec', 'probe-trust.json');
 }
 
-function readTrustfile(storeRoot: string): string[] {
-  const path = join(storeRoot, TRUSTFILE);
-  if (!existsSync(path)) return [];
+export function hashProbeCommand(cmd: string, storeRoot?: string): string {
+  const payload = storeRoot ? `${canonicalize(storeRoot)}\0${cmd}` : cmd;
+  return createHash('sha256').update(payload).digest('hex');
+}
+
+function readTrustfile(trustPath: string): string[] {
+  if (!existsSync(trustPath)) return [];
   try {
-    const parsed = JSON.parse(readFileSync(path, 'utf8'));
+    const parsed = JSON.parse(readFileSync(trustPath, 'utf8'));
     return Array.isArray(parsed?.trusted) ? parsed.trusted.filter((h: unknown) => typeof h === 'string') : [];
   } catch {
     return []; // unreadable trustfile = nothing trusted; fail closed
@@ -105,21 +114,27 @@ function readTrustfile(storeRoot: string): string[] {
 }
 
 export function isProbeTrusted(storeRoot: string, cmd: string): boolean {
-  return readTrustfile(storeRoot).includes(hashProbeCommand(cmd));
+  const trustPath = probeTrustfilePath();
+  return readTrustfile(trustPath).includes(hashProbeCommand(cmd, storeRoot));
 }
 
 /**
- * Record this machine's consent to run `cmd`. Also ensures the trustfile is
- * gitignored in the store so consent never syncs to another machine.
+ * Record this machine's consent to run `cmd` for `storeRoot` in the
+ * machine-local trustfile outside the store. Written atomically via temp file
+ * + rename so concurrent probe runs cannot corrupt the trustfile.
  */
 export function trustProbeCommand(storeRoot: string, cmd: string): void {
-  const trusted = new Set(readTrustfile(storeRoot));
-  trusted.add(hashProbeCommand(cmd));
-  writeFileSync(join(storeRoot, TRUSTFILE), JSON.stringify({ trusted: [...trusted] }, null, 2) + '\n');
-  const gitignore = join(storeRoot, '.gitignore');
-  const line = TRUSTFILE;
-  const existing = existsSync(gitignore) ? readFileSync(gitignore, 'utf8') : '';
-  if (!existing.split('\n').some((l) => l.trim() === line)) {
-    appendFileSync(gitignore, (existing.endsWith('\n') || existing === '' ? '' : '\n') + line + '\n');
+  const trustPath = probeTrustfilePath();
+  const dir = dirname(trustPath);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const trusted = new Set(readTrustfile(trustPath));
+  trusted.add(hashProbeCommand(cmd, storeRoot));
+  const tmpPath = `${trustPath}.tmp.${process.pid}.${Date.now()}`;
+  try {
+    writeFileSync(tmpPath, JSON.stringify({ trusted: [...trusted] }, null, 2) + '\n', { mode: 0o600 });
+    renameSync(tmpPath, trustPath);
+  } catch (err) {
+    try { rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
+    throw err;
   }
 }

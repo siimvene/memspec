@@ -4,6 +4,7 @@ import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { loadConfig } from '../lib/config.js';
 import { claimsOf, matchesClaim, resolveLayerPath } from '../lib/registry.js';
+import { redactSecretPatterns } from '../lib/secrets.js';
 import { MemspecStore } from '../lib/store.js';
 import type { TrajectoryRecord } from './normalize.js';
 
@@ -48,22 +49,8 @@ const LLM_TIMEOUT_MS = 180_000;
 const MAX_FAILURES = 3;
 const REDUCE_MIN_DAYS = 6;
 
-const REDACT_PATTERNS: RegExp[] = [
-  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
-  /\b(sk|pk)-[A-Za-z0-9_-]{16,}\b/g,
-  /\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g,
-  /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g,
-  /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g,
-  /\bAKIA[0-9A-Z]{16}\b/g,
-  /\beyJ[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, // JWT
-  /\b(password|passwd|secret|token|api[_-]?key)\s*[=:]\s*['"]?[^\s'"]{8,}/gi,
-  /\bBearer\s+[A-Za-z0-9._-]{20,}\b/g,
-];
-
 export function redactSecrets(text: string): string {
-  let out = text;
-  for (const re of REDACT_PATTERNS) out = out.replace(re, '[REDACTED]');
-  return out;
+  return redactSecretPatterns(text);
 }
 
 interface IngestState {
@@ -170,7 +157,7 @@ function trajectoryToPrompt(records: TrajectoryRecord[]): string {
 
 function runLlm(prompt: string): { ok: boolean; output: string } {
   const bin = process.env.MEMSPEC_DISTILL_BIN || process.env.MEMSPEC_LLM_BIN || 'claude';
-  const args = (process.env.MEMSPEC_DISTILL_ARGS ?? '--model haiku -p').split(' ').filter(Boolean);
+  const args = (process.env.MEMSPEC_DISTILL_ARGS ?? '--model haiku -p').trim().split(/\s+/).filter(Boolean);
   const child = spawnSync(bin, args, { input: prompt, encoding: 'utf8', timeout: LLM_TIMEOUT_MS });
   if (child.error || child.status !== 0) {
     const detail = child.stderr?.trim() || child.stdout?.trim() || (child.error ? String(child.error) : `exit ${child.status}`);
@@ -294,7 +281,12 @@ export function runReduce(options: ReduceOptions): string {
   // reduces into this store.
   const registry: Array<{ root: string; priority: number; claims: string[] }> = [];
   for (const layer of loadConfig(root).stores ?? []) {
-    const layerRoot = new MemspecStore(resolveLayerPath(layer.path, join(root, '..'))).root;
+    // Read-only layers must never receive reduced experience digests, and
+    // explicit layer paths must never walk upward to an unrelated store (C1).
+    if (!layer.writable) continue;
+    const layerStore = new MemspecStore(resolveLayerPath(layer.path, join(root, '..')), { walk: false });
+    if (!layerStore.exists) continue;
+    const layerRoot = layerStore.root;
     if (!registry.some((r) => r.root === layerRoot)) {
       registry.push({ root: layerRoot, priority: layer.priority, claims: claimsOf(layerRoot) });
     }
@@ -342,7 +334,14 @@ export function runReduce(options: ReduceOptions): string {
       }
     }
     const outDir = join(storeRoot, 'digests');
-    const outFile = join(outDir, `${period}-${host}.md`);
+    let outFile = join(outDir, `${period}-${host}.md`);
+    if (existsSync(outFile)) {
+      // Never overwrite an earlier reduce run from the same day (--force twice
+      // would otherwise destroy the first batch while keeping it marked covered).
+      let suffix = 2;
+      while (existsSync(join(outDir, `${period}-${host}-${suffix}.md`))) suffix++;
+      outFile = join(outDir, `${period}-${host}-${suffix}.md`);
+    }
     if (!options.dryRun) {
       mkdirSync(outDir, { recursive: true });
       writeFileSync(outFile, parts.join('\n'));

@@ -1,4 +1,7 @@
 import { projectRootForStore } from '../lib/anchors.js';
+import { shellQuote } from '../lib/claude-config.js';
+import { CompositeStore } from '../lib/composite-store.js';
+import { withFileLock } from '../lib/lock.js';
 import { checkProbe, getProbe, isProbeTrusted, runProbeCommand, trustProbeCommand } from '../lib/probe.js';
 import { MemspecStore } from '../lib/store.js';
 
@@ -27,9 +30,11 @@ export interface ProbeResult {
  * Nothing on a read path (search/status/context/loadAll) ever reaches here.
  */
 export function runProbe(id: string, options: ProbeOptions): ProbeResult {
-  const store = new MemspecStore(options.cwd);
-  const item = store.findById(id);
-  if (!item) throw new Error(`Memory not found: ${id}`);
+  const composite = CompositeStore.forCwd(options.cwd);
+  const owner = composite.assertWritableLayerForId(id);
+  const store = owner ? owner.store : new MemspecStore(options.cwd);
+  const initial = store.findById(id);
+  if (!initial) throw new Error(`Memory not found: ${id}`);
 
   const projectRoot = projectRootForStore(store.root);
   const timeoutMs = (options.timeout ?? 30) * 1000;
@@ -37,20 +42,27 @@ export function runProbe(id: string, options: ProbeOptions): ProbeResult {
   if (options.set !== undefined) {
     const cmd = options.set.trim();
     if (!cmd) throw new Error('--set requires a non-empty command');
-    if (item.state !== 'active') {
-      throw new Error(`Cannot set a probe on a ${item.state} memory (only active memories)`);
+    if (initial.state !== 'active') {
+      throw new Error(`Cannot set a probe on a ${initial.state} memory (only active memories)`);
     }
     const { hash } = runProbeCommand(cmd, projectRoot, timeoutMs);
     // The user typed this command — that IS the consent. Trust it on this
     // machine so subsequent re-checks run without a second approval.
     trustProbeCommand(store.root, cmd);
-    store.updateItem({
-      ...item,
-      probe: { cmd, hash },
-      last_verified: new Date().toISOString(),
-      verified_with: 'probe',
-      stale: undefined,
-    });
+    withFileLock(store.root, `record-${id}`, () => {
+      const fresh = store.findById(id);
+      if (!fresh) throw new Error(`Memory not found: ${id}`);
+      if (fresh.state !== 'active') {
+        throw new Error(`Cannot set a probe on a ${fresh.state} memory (only active memories)`);
+      }
+      store.updateItem({
+        ...fresh,
+        probe: { cmd, hash },
+        last_verified: new Date().toISOString(),
+        verified_with: 'probe',
+        stale: undefined,
+      });
+    }, { waitMs: 10_000 });
     return {
       id,
       status: 'set',
@@ -58,7 +70,7 @@ export function runProbe(id: string, options: ProbeOptions): ProbeResult {
     };
   }
 
-  const probe = getProbe(item);
+  const probe = getProbe(initial);
   if (!probe) {
     return {
       id,
@@ -90,9 +102,12 @@ export function runProbe(id: string, options: ProbeOptions): ProbeResult {
     // The probe actually ran and the world still matches the baseline — that
     // is a real mechanical witness; refresh recency. check_by scheduling
     // stays verify's job.
-    if (item.state === 'active') {
-      store.updateItem({ ...item, last_verified: new Date().toISOString(), verified_with: 'probe', stale: undefined });
-    }
+    withFileLock(store.root, `record-${id}`, () => {
+      const fresh = store.findById(id);
+      if (fresh && fresh.state === 'active') {
+        store.updateItem({ ...fresh, last_verified: new Date().toISOString(), verified_with: 'probe', stale: undefined });
+      }
+    }, { waitMs: 10_000 });
     return { id, status: 'ok', message: `PROBE OK ${id} — \`${probe.cmd}\` output unchanged (${probe.hash.substring(0, 12)})` };
   }
   if (result.status === 'drifted') {
@@ -101,7 +116,7 @@ export function runProbe(id: string, options: ProbeOptions): ProbeResult {
       status: 'drifted',
       message: `PROBE DRIFTED ${id} — \`${probe.cmd}\`\n  stored:  ${probe.hash.substring(0, 12)}\n  current: ${result.hash?.substring(0, 12)}\n` +
         `Review, then either: memspec supersede ${id} --reason "..." --body "..." (now wrong), ` +
-        `or memspec probe ${id} --set "${probe.cmd}" (re-baseline if still true).`,
+        `or memspec probe ${id} --set ${shellQuote(probe.cmd)} (re-baseline if still true).`,
     };
   }
   return {

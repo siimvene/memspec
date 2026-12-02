@@ -240,12 +240,53 @@ function inheritedScope(contributors: MemoryItem[]): string | undefined {
 function crossLayerTarget(composite: CompositeStore, targetId: string, options: SupersedeOptions): SupersedeResult | null {
   const owner = composite.layerForId(targetId);
   if (!owner || owner.writable) return null;
-  const body = options.body;
-  if (body === undefined || body === null) return null;
-  if ((options.mergeFrom ?? []).some((id) => id !== targetId)) return null;
   const writable = composite.layers.filter((l) => l.writable);
   if (writable.length !== 1) return null;
   const local = writable[0];
+
+  // Retraction of an orphaned local duplicate whose read-only twin is ALREADY
+  // superseded in this view (e.g. a promoted record that left an active copy
+  // behind in the writable layer): archive the local duplicate without
+  // touching the read-only layer.
+  const body = options.body;
+  if ((body === undefined || body === null) && !(options.mergeFrom ?? []).some((id) => id !== targetId)) {
+    const localDup = local.store.exists ? local.store.findById(targetId) : null;
+    const pending = localDup && localDup.state === 'active'
+      ? composite.pendingPromotions({ fresh: true }).get(targetId)
+      : undefined;
+    if (localDup && pending) {
+      return withSupersedeLock(local.store.root, targetId, () =>
+        withFileLock(local.store.root, CLAIM_WRITE_LOCK, () => {
+          const freshDup = local.store.findById(targetId);
+          if (!freshDup || freshDup.state !== 'active') {
+            throw new Error(`Item "${targetId}" is ${freshDup?.state ?? 'missing'}, not active`);
+          }
+          const reason = assertSupersedable(freshDup, options.overrideOperator ?? false, options.reason, options.channel);
+          const { source, claimed } = sourceForChannel(options.source ?? 'unknown', options.channel);
+          freshDup.state = 'superseded';
+          freshDup.superseded_by = pending.id;
+          freshDup.supersede_reason = reason;
+          markSuperseded(freshDup, 'replace');
+          local.store.moveToArchive(freshDup, 'superseded');
+          appendOutcome(local.store.root, targetId, 'corrected', { source, note: reason });
+          return {
+            survivor_id: pending.id,
+            superseded_ids: [targetId],
+            reason,
+            pending_promotion: { layer: owner.name, target_id: targetId },
+            ...(claimed ? { source_warning: sourceDowngradeWarning(claimed, source) } : {}),
+            message:
+              `Archived orphaned local duplicate ${targetId} in layer '${local.name}' (already superseded in view by ${pending.id}; read-only layer '${owner.name}' untouched)\n` +
+              `Reason: ${reason}`,
+          };
+        }, { waitMs: 10_000 }),
+      );
+    }
+    return null;
+  }
+
+  if (body === undefined || body === null) return null;
+  if ((options.mergeFrom ?? []).some((id) => id !== targetId)) return null;
 
   const target = owner.store.findById(targetId);
   if (!target) return null;
@@ -335,6 +376,17 @@ function writeCrossLayerReplacement(
   }
 
   local.store.writeItem(replacement);
+  // If an identical duplicate of targetId ALSO sits active in the local
+  // writable layer (left over from an earlier promotion), archive that local
+  // copy so it cannot linger active beside its replacement.
+  const localDup = local.store.findById(targetId);
+  if (localDup && localDup.state === 'active') {
+    localDup.state = 'superseded';
+    localDup.superseded_by = newId;
+    localDup.supersede_reason = reason;
+    markSuperseded(localDup, 'replace');
+    local.store.moveToArchive(localDup, 'superseded');
+  }
   appendOutcome(local.store.root, targetId, 'corrected', { source, note: reason });
 
   return {

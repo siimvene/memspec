@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { effectiveSourceKind, operatorOverMcpError, sourceForChannel, type WriteChannel } from '../lib/source.js';
 import { CompositeStore } from '../lib/composite-store.js';
+import { withFileLock } from '../lib/lock.js';
 import { MemspecStore } from '../lib/store.js';
 import type { MemoryItem } from '../lib/types.js';
 
@@ -113,7 +114,12 @@ export function runRelate(options: RelateOptions): RelateResult {
   }
 
   const { store, view } = writableStoreFor(options.cwd, options.from);
+  if (!store.findById(options.from)) throw new Error(`Memory not found: ${options.from}`);
 
+  return withFileLock(store.root, `record-${options.from}`, () => relateInStore(store, view, options, type), { waitMs: 10_000 });
+}
+
+function relateInStore(store: MemspecStore, view: CompositeStore, options: RelateOptions, type: RelationType): RelateResult {
   const from = store.findById(options.from);
   if (!from) throw new Error(`Memory not found: ${options.from}`);
   assertNotQuestion(from, 'relate');
@@ -299,7 +305,12 @@ export function runUnrelate(options: UnrelateOptions): UnrelateResult {
   }
 
   const { store } = writableStoreFor(options.cwd, options.from);
+  if (!store.findById(options.from)) throw new Error(`Memory not found: ${options.from}`);
 
+  return withFileLock(store.root, `record-${options.from}`, () => unrelateInStore(store, options, type), { waitMs: 10_000 });
+}
+
+function unrelateInStore(store: MemspecStore, options: UnrelateOptions, type: RelationType): UnrelateResult {
   const from = store.findById(options.from);
   if (!from) throw new Error(`Memory not found: ${options.from}`);
   assertNotQuestion(from, 'unrelate');

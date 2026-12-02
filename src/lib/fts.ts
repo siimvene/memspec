@@ -11,7 +11,10 @@
  */
 
 import Database from 'better-sqlite3';
-import { existsSync, statSync, unlinkSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, renameSync, rmSync, statSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { withFileLock } from './lock.js';
 import { SCOPE_UNIVERSAL } from './scope.js';
 import type { MemoryItem } from './types.js';
 
@@ -65,7 +68,7 @@ export class FtsIndex {
       // drop and recreate, then let openOrBuild repopulate.
       const staleSchema = hasSchema && !this.hasCurrentSchema();
       if (staleSchema) {
-        this.db.exec('DROP TABLE IF EXISTS items_fts; DROP TABLE IF EXISTS items;');
+        this.db.exec('DROP TABLE IF EXISTS items_fts; DROP TABLE IF EXISTS items; DROP TABLE IF EXISTS meta;');
       }
       this.fresh = !hasSchema || staleSchema;
     } else {
@@ -74,6 +77,15 @@ export class FtsIndex {
     }
 
     if (this.fresh) {
+      // Cache metadata table (active-set fingerprint so deletes/archives invalidate
+      // even when no remaining file's mtime moved forward).
+      this.db.exec(`
+        CREATE TABLE meta (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        );
+      `);
+
       // Item metadata table for type/recency/scope filtering
       this.db.exec(`
         CREATE TABLE items (
@@ -100,6 +112,10 @@ export class FtsIndex {
   /** Does the on-disk `items` table carry every column this version queries? */
   private hasCurrentSchema(): boolean {
     try {
+      const hasMeta = this.db
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='meta'")
+        .get() !== undefined;
+      if (!hasMeta) return false;
       const columns = this.db.prepare('PRAGMA table_info(items)').all() as Array<{ name: string }>;
       const names = new Set(columns.map((c) => c.name));
       return names.has('scope');
@@ -108,29 +124,87 @@ export class FtsIndex {
     }
   }
 
+  /** Fingerprint of the active item id set stored in `meta` (catches deletions/archives). */
+  private readFingerprint(): string | null {
+    try {
+      const row = this.db.prepare("SELECT value FROM meta WHERE key = 'fingerprint'").get() as { value: string } | undefined;
+      return row?.value ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  private writeFingerprint(fingerprint: string): void {
+    this.db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('fingerprint', ?)").run(fingerprint);
+  }
+
   /**
    * Open an on-disk FTS cache if it's still valid (cache mtime newer than every
-   * source file mtime, schema matching this version). Stale caches are unlinked
-   * or recreated and rebuilt. Returns a populated FtsIndex the caller can search
-   * against directly. `sources` is either the source file list, or the newest
-   * source mtime when the caller already stat-ed every file (the store's load
-   * pass does).
+   * source file mtime, schema matching this version, AND active-id fingerprint
+   * matching `items` so deletions/archives never linger in `.fts.db`).
+   *
+   * Rebuilds write into a temp file under a store-local lock and atomically
+   * `renameSync` over `cachePath`, so concurrent readers keep reading their
+   * open inode cleanly without ever observing a half-built or unlinked DB.
    */
   static openOrBuild(cachePath: string, sources: string[] | number, items: MemoryItem[]): FtsIndex {
-    if (existsSync(cachePath) && isCacheFresh(cachePath, sources)) {
-      const cached = new FtsIndex(cachePath);
-      // `fresh` here means the constructor had to recreate the schema, i.e. the
-      // file was written by an older version — the rows are gone with it.
-      if (cached.fresh) cached.populate(items);
-      return cached;
+    const fingerprint = activeSetFingerprint(items);
+    const tryOpenValid = (): FtsIndex | null => {
+      if (!existsSync(cachePath) || !isCacheFresh(cachePath, sources)) return null;
+      let cached: FtsIndex | undefined;
+      try {
+        cached = new FtsIndex(cachePath);
+        if (!cached.fresh && cached.readFingerprint() === fingerprint) return cached;
+        cached.close();
+        return null;
+      } catch {
+        try { cached?.close(); } catch { /* ignore */ }
+        return null;
+      }
+    };
+
+    const existing = tryOpenValid();
+    if (existing) return existing;
+
+    const storeRoot = dirname(cachePath);
+    const rebuild = (): void => {
+      // Another process may have finished rebuilding while we waited on the lock.
+      const raced = tryOpenValid();
+      if (raced) {
+        raced.close();
+        return;
+      }
+      const tmpPath = `${cachePath}.tmp.${process.pid}.${Date.now()}`;
+      let built: FtsIndex | undefined;
+      try {
+        built = new FtsIndex(tmpPath);
+        built.populate(items);
+        built.writeFingerprint(fingerprint);
+        built.close();
+        built = undefined;
+        renameSync(tmpPath, cachePath);
+      } catch (err) {
+        try { built?.close(); } catch { /* ignore */ }
+        try { rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
+        throw err;
+      }
+    };
+
+    try {
+      withFileLock(storeRoot, 'fts-rebuild', rebuild, { waitMs: 10_000 });
+      return new FtsIndex(cachePath);
+    } catch (err) {
+      // Only fall back to an in-memory index when the store directory itself
+      // is read-only (e.g. a read-only team store layer); surface real cache
+      // corruption / EISDIR errors so callers fail closed.
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'EROFS' || code === 'EACCES' || code === 'EPERM') {
+        const mem = new FtsIndex();
+        mem.populate(items);
+        return mem;
+      }
+      throw err;
     }
-    // Stale or missing — drop the old file before constructing.
-    if (existsSync(cachePath)) {
-      try { unlinkSync(cachePath); } catch { /* ignore */ }
-    }
-    const fts = new FtsIndex(cachePath);
-    fts.populate(items);
-    return fts;
   }
 
   /**
@@ -331,6 +405,15 @@ export function queryTokenPresence(queryWords: string[], texts: string[]): { que
   } finally {
     db.close();
   }
+}
+
+/** Deterministic hash of the active id set (count + sorted ids) to detect deletions/archives. */
+function activeSetFingerprint(items: MemoryItem[]): string {
+  const hash = createHash('sha256');
+  hash.update(`${items.length}\n`);
+  const ids = items.map((i) => i.id).sort();
+  for (const id of ids) hash.update(`${id}\n`);
+  return hash.digest('hex');
 }
 
 /** Cache is fresh iff every source file mtime <= cache mtime. */
