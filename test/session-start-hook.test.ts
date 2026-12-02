@@ -78,19 +78,26 @@ test('resolveCliScript (win32): falls back to stamped installedCliPath when PATH
   assert.equal(resolved, stamped);
 });
 
-test('resolveCliScript (win32): prefers active PATH install over stale stamped path', () => {
-  const active = 'C:\\nvm4w\\nodejs\\node_modules\\memspec\\dist\\cli.js';
-  const stale = 'C:\\old-node\\node_modules\\memspec\\dist\\cli.js';
-  const files = new Set(['C:\\nvm4w\\nodejs\\memspec.cmd', active, stale]);
+test('resolveCliScript (win32): resolves known local paths without probing disconnected PATH drives', () => {
+  const probed: string[] = [];
+  const stamped = 'C:\\Users\\alice\\.volta\\tools\\image\\packages\\memspec\\node_modules\\memspec\\dist\\cli.js';
   const resolved = hookMod.resolveCliScript({
     platform: 'win32',
-    env: { PATH: 'C:\\nvm4w\\nodejs' },
-    execPath: 'C:\\nvm4w\\nodejs\\node.exe',
+    env: { PATH: 'Z:\\disconnected-share\\bin;C:\\other' },
+    execPath: 'C:\\Program Files\\nodejs\\node.exe',
     hookDir: 'C:\\Users\\alice\\.claude\\hooks',
-    installedCliPath: stale,
-    isFile: (p: string) => files.has(p),
+    installedCliPath: stamped,
+    isFile: (p: string) => {
+      probed.push(p);
+      return p === stamped;
+    },
   });
-  assert.equal(resolved, active);
+  assert.equal(resolved, stamped);
+  assert.equal(
+    probed.some((p) => p.startsWith('Z:\\')),
+    false,
+    `must not probe Z:\\ on PATH before known local candidates: ${probed.join(', ')}`,
+  );
 });
 
 test('spawnMemspec (win32): invokes node directly with resolved cli.js and never uses shell or bare memspec', () => {
