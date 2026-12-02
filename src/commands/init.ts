@@ -203,6 +203,9 @@ export function installClaudeCodeHooks(
   const targetHooksDir = join(claudeDir, 'hooks');
   mkdirSync(targetHooksDir, { recursive: true });
 
+  const installedCliPath = resolve(sourceHooksDir, '..', 'dist', 'cli.js');
+  const cliPathToStamp = existsSync(installedCliPath) ? installedCliPath : null;
+
   for (const hook of HOOKS_TO_INSTALL) {
     const src = join(sourceHooksDir, hook.file);
     const dst = join(targetHooksDir, hook.file);
@@ -210,7 +213,15 @@ export function installClaudeCodeHooks(
       messages.push(`Skipped ${hook.file} (not found in package)`);
       continue;
     }
-    copyFileSync(src, dst);
+    if (hook.file === 'memspec-session-start.js' && cliPathToStamp) {
+      const content = readFileSync(src, 'utf8').replace(
+        /^const INSTALLED_CLI_PATH = null;$/m,
+        () => `const INSTALLED_CLI_PATH = ${JSON.stringify(cliPathToStamp)};`,
+      );
+      writeFileSync(dst, content, 'utf8');
+    } else {
+      copyFileSync(src, dst);
+    }
     try {
       chmodSync(dst, 0o755);
     } catch {
