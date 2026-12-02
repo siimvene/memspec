@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.14.2 — 2026-12-02
+
+Patch release fixing the Claude Code `SessionStart` hook on Windows.
+
+- **Bugfix (#17):** `hooks/memspec-session-start.js` now resolves `dist/cli.js` and invokes it via `process.execPath` directly (no `shell: true`), fixing `ENOENT` on Windows `.cmd` shims and stripped-`PATH` launches. `memspec init` stamps the package's resolved `dist/cli.js` path into the installed hook.
+
 ## 0.14.1 — 2026-12-02
 
 Maintenance release with dependency updates and bugfixes.

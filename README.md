@@ -155,7 +155,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: npm install -g memspec@0.14.1
+      - run: npm install -g memspec@0.14.2
       - name: memspec check
         env:
           EVENT: ${{ github.event_name }}
