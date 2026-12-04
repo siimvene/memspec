@@ -181,16 +181,47 @@ function outcomesFor(storeRoot: string): OutcomeEntry[] {
  * returned map and its entries are fresh on every call.
  */
 export function computeUsageStats(storeRoot: string): Map<string, UsageStatsEntry> {
+  return computeUsageStatsAcross([storeRoot]);
+}
+
+/** Add one store's fold to `into`, copying: a cursor's own maps and sets are never shared. */
+function absorbFold(into: UsageFold, from: UsageFold): void {
+  for (const [id, last] of from.lastReferenced) {
+    const current = into.lastReferenced.get(id);
+    if (last && (!current || last.ms > current.ms)) into.lastReferenced.set(id, last);
+    else if (!into.lastReferenced.has(id)) into.lastReferenced.set(id, last);
+  }
+  for (const [id, set] of from.sessions) {
+    const sessions = into.sessions.get(id) ?? new Set<string>();
+    for (const session of set) sessions.add(session);
+    into.sessions.set(id, sessions);
+  }
+}
+
+/**
+ * `computeUsageStats` over every store of a layered view. A hit is logged
+ * into the layer that owns the record (`recordSurfacedHitsByLayer`), and an
+ * outcome into the primary, so one store's files alone describe a team-layer
+ * record as never retrieved. Per id: the latest receipt of any log, the
+ * distinct sessions of all of them (a session that reached the record through
+ * two logs is one session) and the outcomes of each store. A root named twice
+ * is read once. Never throws.
+ */
+export function computeUsageStatsAcross(storeRoots: Iterable<string>): Map<string, UsageStatsEntry> {
+  const roots = [...new Set(storeRoots)];
   const stats = new Map<string, UsageStatsEntry>();
-  const { fold: committed, pending } = usageFoldFor(storeRoot);
-  let fold = committed;
-  if (pending.length > 0) {
-    // Apply the unterminated last line to a copy, so the cursor never holds it.
-    fold = {
-      lastReferenced: new Map(committed.lastReferenced),
-      sessions: new Map([...committed.sessions].map(([id, set]) => [id, new Set(set)])),
-    };
-    for (const entry of pending) foldEntry(fold, entry);
+  const parts = roots.map((root) => usageFoldFor(root));
+  let fold: UsageFold;
+  if (parts.length === 1 && parts[0].pending.length === 0) {
+    fold = parts[0].fold; // one store, nothing unterminated: read the cursor's fold as it is
+  } else {
+    // Join into a copy, so no cursor ever holds another store's rows or an
+    // unterminated last line.
+    fold = newFold();
+    for (const { fold: committed, pending } of parts) {
+      absorbFold(fold, committed);
+      for (const entry of pending) foldEntry(fold, entry);
+    }
   }
 
   for (const [id, last] of fold.lastReferenced) {
@@ -200,13 +231,15 @@ export function computeUsageStats(storeRoot: string): Map<string, UsageStatsEntr
     stats.set(id, stat);
   }
 
-  for (const outcome of outcomesFor(storeRoot)) {
-    if (!outcome.id) continue;
-    const stat = stats.get(outcome.id) ?? emptyStats();
-    if (outcome.outcome === 'useful') stat.useful++;
-    else if (outcome.outcome === 'dead_end') stat.dead_end++;
-    else if (outcome.outcome === 'corrected') stat.corrected++;
-    stats.set(outcome.id, stat);
+  for (const root of roots) {
+    for (const outcome of outcomesFor(root)) {
+      if (!outcome.id) continue;
+      const stat = stats.get(outcome.id) ?? emptyStats();
+      if (outcome.outcome === 'useful') stat.useful++;
+      else if (outcome.outcome === 'dead_end') stat.dead_end++;
+      else if (outcome.outcome === 'corrected') stat.corrected++;
+      stats.set(outcome.id, stat);
+    }
   }
 
   return stats;

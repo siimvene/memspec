@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { ulid } from 'ulid';
 import { makeTempProject, REPO_ROOT, runCli } from './helpers.js';
 import { McpSession } from './mcp-session.js';
 import { buildStatusReport } from '../src/commands/status.js';
 import { MemspecStore } from '../src/lib/store.js';
-import { computeUsageStats } from '../src/lib/usage-stats.js';
+import { computeUsageStats, computeUsageStatsAcross } from '../src/lib/usage-stats.js';
 import type { MemoryFrontmatter } from '../src/lib/types.js';
 
 /**
@@ -347,4 +347,115 @@ test('#27: search logs a team-layer hit into the team store usage.jsonl, not the
     assert.equal(row.surface, 'cli');
     assert.equal(row.session, 'search-layer-1');
   }
+});
+
+// BACKLOG #4 — the receipts #27 moved into the owning layer were still read
+// from the primary alone, so a team-layer record never showed them.
+
+/** A personal store layered over a read-only team store, as the #27 tests build it. */
+async function makeLayeredView(): Promise<{ home: string; team: string }> {
+  const base = await makeTempProject();
+  const home = join(base, 'home');
+  const team = join(base, 'team');
+  await runCli(['init', '--cwd', home]);
+  await runCli(['init', '--cwd', team]);
+  await writeFile(join(home, '.memspec', 'config.yaml'), [
+    'stores:',
+    '  - name: personal', '    path: ~/.memspec', '    priority: 10', '    writable: true',
+    '  - name: team', `    path: ${join(team, '.memspec')}`, '    priority: 0', '    writable: false',
+    '',
+  ].join('\n'));
+  return { home, team };
+}
+
+test('BACKLOG #4: a team-layer hit carries last_referenced and sessions on the next search through the view', async () => {
+  const { home, team } = await makeLayeredView();
+  const teamId = await firstId((await runCli(['remember', 'fact', 'Team fact about gaskets', '--cwd', team, '--source', 'test'])).stdout);
+
+  await runCli(['search', 'gaskets', '--cwd', home], undefined, { HOME: home, MEMSPEC_SESSION_ID: 'layer-read-1' });
+  const second = await runCli(['search', 'gaskets', '--cwd', home, '--json'], undefined, { HOME: home, MEMSPEC_SESSION_ID: 'layer-read-2' });
+
+  const rows = (JSON.parse(second.stdout) as { results: Array<{ id: string; last_referenced?: string; sessions?: number }> }).results;
+  const row = rows.find((r) => r.id === teamId);
+  assert.ok(row, 'the team record is a hit through the layered view');
+  assert.ok(row.last_referenced, 'the receipt written into the team store is read back');
+  assert.equal(row.sessions, 1, 'the first search is the one session on record when the second one reads');
+});
+
+test('BACKLOG #4: memspec_get reports the receipts of a team-layer record', async () => {
+  const { home, team } = await makeLayeredView();
+  const teamId = await firstId((await runCli(['remember', 'fact', 'Team fact about flanges', '--cwd', team, '--source', 'test'])).stdout);
+  await runCli(['search', 'flanges', '--cwd', home], undefined, { HOME: home, MEMSPEC_SESSION_ID: 'layer-get-1' });
+
+  const session = new McpSession([join(REPO_ROOT, 'src/mcp.ts'), '--cwd', home], { HOME: home });
+  try {
+    await session.request('initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'memspec-layered-usage-test', version: '0.0.0' },
+    });
+    session.notify('notifications/initialized', {});
+    const call = await session.request('tools/call', { name: 'memspec_get', arguments: { id: teamId } });
+    assert.equal(call.error, undefined);
+    const parsed = JSON.parse((call.result as { content: Array<{ text: string }> }).content[0].text) as {
+      id: string; last_referenced?: string; sessions?: number;
+    };
+    assert.equal(parsed.id, teamId);
+    assert.ok(parsed.last_referenced, 'the receipt in the team store reaches memspec_get');
+    assert.equal(parsed.sessions, 1);
+  } finally {
+    await session.close();
+  }
+});
+
+test('BACKLOG #4: the boot list ranks a team-layer record by the receipts in its own layer', async () => {
+  const { home, team } = await makeLayeredView();
+  const oftenUsed = seedItem(team, { title: 'Team fact retrieved often', createdDaysAgo: 10 });
+  seedItem(team, { title: 'Team fact nobody retrieves', createdDaysAgo: 1 });
+  const order = (stdout: string): [number, number] =>
+    [stdout.indexOf('Team fact retrieved often'), stdout.indexOf('Team fact nobody retrieves')];
+
+  // Same type, no receipts: the record witnessed nine days later ranks first.
+  const [oldBefore, freshBefore] = order((await runCli(['context', '--cwd', home], undefined, { HOME: home })).stdout);
+  assert.ok(oldBefore >= 0 && freshBefore >= 0, 'both team records are in the boot list');
+  assert.ok(freshBefore < oldBefore, 'without receipts freshness decides');
+
+  // Fifteen retrievals in the window double a score (usage_boost 2.0); nine
+  // days of a 45-day half-life cost 13%. The receipts sit in the TEAM store.
+  const at = new Date().toISOString();
+  await writeFile(
+    join(team, '.memspec', 'usage.jsonl'),
+    Array.from({ length: 15 }, () => JSON.stringify({ id: oftenUsed, retrieved_at: at })).join('\n') + '\n',
+  );
+  const [oldAfter, freshAfter] = order((await runCli(['context', '--cwd', home], undefined, { HOME: home })).stdout);
+  assert.ok(oldAfter >= 0 && freshAfter >= 0);
+  assert.ok(oldAfter < freshAfter, 'the receipts in the team store lift the record the team keeps retrieving');
+});
+
+test('BACKLOG #4: computeUsageStatsAcross joins the logs — a session in two of them counts once, a store named twice is read once', async () => {
+  const base = await makeTempProject();
+  const owner = join(base, 'owner', '.memspec');
+  const primary = join(base, 'primary', '.memspec');
+  await mkdir(owner, { recursive: true });
+  await mkdir(primary, { recursive: true });
+  const id = `ms_${ulid()}`;
+  const row = (retrieved_at: string, session: string): string => JSON.stringify({ id, retrieved_at, session });
+  // The owning layer holds the receipts written since 0.11; the primary holds
+  // an older row for the same record (before #27 every hit was logged there)
+  // and the outcome, which is still written into the primary.
+  await writeFile(join(owner, 'usage.jsonl'), [row('2026-11-02T10:00:00.000Z', 's1'), row('2026-11-03T10:00:00.000Z', 's2')].join('\n') + '\n');
+  await writeFile(join(primary, 'usage.jsonl'), row('2026-10-01T10:00:00.000Z', 's1') + '\n');
+  await writeFile(join(primary, 'outcomes.jsonl'), JSON.stringify({ id, outcome: 'dead_end', at: '2026-11-03T11:00:00.000Z' }) + '\n');
+
+  const joined = computeUsageStatsAcross([primary, owner, primary]).get(id);
+  assert.equal(joined?.last_referenced, '2026-11-03T10:00:00.000Z', 'the latest receipt of any log');
+  assert.equal(joined?.sessions, 2, 's1 appears in both logs and is one session');
+  assert.equal(joined?.dead_end, 1, 'named twice, the primary still contributes its outcome once');
+
+  // One store on its own reads exactly as before.
+  const alone = computeUsageStats(primary).get(id);
+  assert.equal(alone?.last_referenced, '2026-10-01T10:00:00.000Z');
+  assert.equal(alone?.sessions, 1);
+  assert.equal(alone?.dead_end, 1);
+  assert.equal(computeUsageStats(owner).get(id)?.dead_end, 0);
 });

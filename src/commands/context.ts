@@ -5,7 +5,7 @@ import { loadConfig } from '../lib/config.js';
 import { assertKnownScope, isVisibleFromScope, resolveScopeForCwd } from '../lib/scope.js';
 import { effectiveSourceKind } from '../lib/source.js';
 import { MEMORY_TYPES, type MemoryItem, type MemoryType } from '../lib/types.js';
-import { recentRetrievalCounts, recordSurfacedHitsByLayer } from '../lib/usage.js';
+import { recentRetrievalCountsAcross, recordSurfacedHitsByLayer } from '../lib/usage.js';
 
 export interface ContextOptions {
   cwd?: string;
@@ -326,7 +326,8 @@ export function runContext(options: ContextOptions): string {
   const limit = Math.min(requestedLimit, HARD_LIMIT);
 
   const now = Date.now();
-  const retrievalCounts = recentRetrievalCounts(store.root, USAGE_WINDOW_DAYS);
+  // Every layer's log: a hit is logged into the layer that owns the record.
+  const retrievalCounts = recentRetrievalCountsAcross(store.roots, USAGE_WINDOW_DAYS);
   const config = loadConfig(store.root);
 
   // Same resolution as `search`: stated by the caller, else derived from cwd.
