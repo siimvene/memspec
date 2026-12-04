@@ -11,7 +11,7 @@ import { type SearchRelevanceMeta, type StoreSearchOptions } from '../lib/store.
 import { type DriftEntry } from '../lib/drift.js';
 import { MEMORY_TYPES, VERIFIED_WITH, type MemoryItem, type MemoryType, type RecordState, type VerifiedWith } from '../lib/types.js';
 import { recordSurfacedHitsByLayer, type UsageSurface } from '../lib/usage.js';
-import { computeUsageStats } from '../lib/usage-stats.js';
+import { computeUsageStatsAcross } from '../lib/usage-stats.js';
 
 export type SearchExpandDepth = 1 | 2 | 3;
 
@@ -674,8 +674,9 @@ export function searchPayload(query: string, options: SearchOptions): SearchPayl
   }
 
   // v0.11 — surface last_referenced/sessions when this id has prior usage-log
-  // history. Never written back to frontmatter; purely a read-side join.
-  const usageStats = computeUsageStats(store.root);
+  // history. Never written back to frontmatter; purely a read-side join, over
+  // every layer's log (a hit is logged into the layer that owns the record).
+  const usageStats = computeUsageStatsAcross(store.roots);
   for (const row of results) {
     const stat = usageStats.get(row.id);
     if (!stat || !stat.last_referenced) continue;

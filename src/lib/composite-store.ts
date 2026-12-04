@@ -393,6 +393,17 @@ export class CompositeStore {
   }
 
   /**
+   * The store root of every layer present on this machine, primary first.
+   * Telemetry is per store (a hit is logged into the layer that owns the
+   * record), so a read of it that is meant to cover the view visits each of
+   * these rather than `root` alone.
+   */
+  get roots(): string[] {
+    const present = this.layers.filter((l) => l.store.exists).map((l) => l.store.root);
+    return [...new Set([this.primary.root, ...present])];
+  }
+
+  /**
    * Per-file load warnings from every layer, preceded by one warning per
    * configured layer whose store directory is absent (#20) so callers that
    * already print `warnings` surface the missing layer without new wiring.

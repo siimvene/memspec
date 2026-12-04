@@ -159,6 +159,23 @@ export function recentRetrievalCounts(storeRoot: string, days: number): Map<stri
   return counts;
 }
 
+/**
+ * `recentRetrievalCounts` over several stores, summed per id. A layered view
+ * logs each hit into the store that owns the record
+ * (`recordSurfacedHitsByLayer`), so the primary's log alone never hears of a
+ * team-layer record, however often it is retrieved. One hit is one row in one
+ * log, so the sum counts it once; a root named twice is read once.
+ */
+export function recentRetrievalCountsAcross(storeRoots: Iterable<string>, days: number): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const root of new Set(storeRoots)) {
+    for (const [id, count] of recentRetrievalCounts(root, days)) {
+      counts.set(id, (counts.get(id) ?? 0) + count);
+    }
+  }
+  return counts;
+}
+
 /** Read every well-formed row of the usage log. Never throws; empty on any failure. */
 export function readUsageEntries(storeRoot: string): UsageEntry[] {
   const path = usagePath(storeRoot);

@@ -23,7 +23,7 @@ import { runQuestion } from './commands/question.js';
 import { homedir } from 'node:os';
 import { CompositeStore } from './lib/composite-store.js';
 import { buildLineage } from './lib/lineage.js';
-import { computeUsageStats } from './lib/usage-stats.js';
+import { computeUsageStatsAcross } from './lib/usage-stats.js';
 import { setProcessSessionLabel } from './lib/usage.js';
 
 const { values } = parseArgs({
@@ -168,7 +168,8 @@ server.tool(
       // own layer. Absent fields (undefined) for an unanchored record.
       const drift = store.annotateDrift([item]).get(item.id);
       // v0.11 — last_referenced/sessions when this id has usage-log history.
-      const usageStat = computeUsageStats(store.root).get(item.id);
+      // Read from every layer's log: the receipt sits with the layer that owns the record.
+      const usageStat = computeUsageStatsAcross(store.roots).get(item.id);
       // Aging signal, judged exactly as memspec_search judges it.
       const aging = agingOf(item, witnessOf(item), getAgingDays(loadConfig(store.root)));
       const payload = {
